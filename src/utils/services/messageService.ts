@@ -19,7 +19,7 @@ import {
 } from '../sqliteMessageStore';
 import { messageQueue } from '../persistentMessageQueue';
 import logger from '../logger';
-import { db, realtimeDb } from '../firebase';
+import { db } from '../firebase';
 import {
   doc,
   getDoc,
@@ -35,13 +35,12 @@ import {
   setDoc,
   runTransaction,
 } from 'firebase/firestore';
-import { ref, set, onChildAdded, remove, get, serverTimestamp as rtdbServerTimestamp } from 'firebase/database';
 import { encryptMessageV2, decryptMessageV2, getConversationKey, deriveSigningKey, signMessage, verifySignature } from '../encryption';
 import { uploadMediaWithProgress } from '../mediaUploadHandler';
-import { presenceService } from './presenceService';
 import { idbPaginator } from '../idbPaginator';
 import { decryptUserData } from '../e2ee';
 import { withRetry } from '../networkRetry';
+import { socketService } from '../socketService';
 
 // Helper to generate conversation ID consistently for both directions
 const getConversationId = (uid1: string, uid2: string) => {
@@ -123,23 +122,27 @@ export const messageService = {
         totalChunks: options.totalChunks || null,
       };
 
-      // TRANSIENT DELIVERY PIPE (Zero Persistence)
-      // Messages stored temporarily in RTDB only for delivery - IMMEDIATELY deleted after recipient receives
-      // _createdAt is used for TTL cleanup of undelivered messages (> 24h old)
-      const deliveryRef = ref(realtimeDb, `delivery/${sanitizePathComponent(toUid)}/${messageId}`);
-
+      // SOCKET.IO DELIVERY PIPE
+      // Send message to server via Socket.IO — server relays to recipient in real-time
       try {
-        await withRetry(async () => {
-          await set(deliveryRef, {
-            ...messageData,
-            fromUid,
-            conversationId,
-            _createdAt: rtdbServerTimestamp(),
-          });
-        }, { operation: 'recordMessage:RTDB_delivery', maxRetries: 3, baseDelayMs: 500 });
-        logger.info('recordMessage', `RTDB pipe write OK → delivery/${sanitizePathComponent(toUid)}/${messageId}`);
-      } catch (rtdbErr) {
-        logger.error('recordMessage', `RTDB delivery FAILED after retries: ${rtdbErr}`);
+        socketService.emit('send-message', {
+          messageId,
+          toUid,
+          fromUid,
+          content: encryptedContent,
+          hmac: hmacSignature,
+          mediaUrl: messageData.mediaUrl,
+          messageType: messageData.messageType,
+          timestamp: ts,
+          status: messageData.status,
+          replyToId: messageData.replyToId,
+          replyToContent: messageData.replyToContent,
+          replyToSender: messageData.replyToSender,
+          conversationId,
+        });
+        logger.info('recordMessage', `Socket.IO delivery OK → message ${messageId}`);
+      } catch (socketErr) {
+        logger.error('recordMessage', `Socket.IO delivery FAILED: ${socketErr}`);
       }
 
       // Save to local persistence - This is our ONLY permanent store
@@ -430,7 +433,8 @@ export const messageService = {
 
       const { messageId, conversationId } = result;
 
-      // Notify recipient via Render FCM relay (fire-and-forget, non-blocking)
+      // Notify recipient via FCM push (fire-and-forget, non-blocking)
+      // Server handles FCM push when Socket.IO delivery finds recipient offline
       const notifyUrl = import.meta.env.VITE_NOTIFY_URL;
       if (notifyUrl) {
         // Determine notification type (messageType: 'text' | 'image' | 'video' | 'audio')
@@ -479,7 +483,7 @@ export const messageService = {
 
   /**
    * Mark message as delivered (double tick)
-   * Uses RTDB transient pipe - receipt sent via RTDB, deleted after receipt
+   * Uses Socket.IO — server relays delivery receipt to sender
    */
   async markMessageDelivered(
     conversationId: string,
@@ -487,17 +491,12 @@ export const messageService = {
     recipientUid: string
   ) {
     try {
-      // Send delivery receipt via RTDB transient pipe (sanitize UID for RTDB path)
-      const receiptRef = ref(realtimeDb, `receipts/${sanitizePathComponent(recipientUid)}/delivered/${messageId}`);
-      await withRetry(async () => {
-        await set(receiptRef, {
-          messageId,
-          conversationId,
-          deliveredAt: Date.now(),
-          timestamp: rtdbServerTimestamp(),
-        });
-      }, { operation: 'markMessageDelivered', maxRetries: 2, baseDelayMs: 300 });
-
+      socketService.emit('message-delivered', {
+        messageId,
+        conversationId,
+        recipientUid,
+        deliveredAt: Date.now(),
+      });
       console.log(`📨 Delivery receipt sent (📨 Double tick): ${messageId}`);
     } catch (error: any) {
       console.error('❌ Error sending delivery receipt:', error.message);
@@ -506,7 +505,7 @@ export const messageService = {
 
   /**
    * Mark message as read (double blue tick)
-   * Uses RTDB transient pipe - receipt sent via RTDB, deleted after receipt
+   * Uses Socket.IO — server relays read receipt to sender
    */
   async markMessageRead(
     conversationId: string,
@@ -514,17 +513,12 @@ export const messageService = {
     readerUid: string
   ) {
     try {
-      // Send read receipt via RTDB transient pipe (sanitize UID for RTDB path)
-      const receiptRef = ref(realtimeDb, `receipts/${sanitizePathComponent(readerUid)}/read/${messageId}`);
-      await withRetry(async () => {
-        await set(receiptRef, {
-          messageId,
-          conversationId,
-          readAt: Date.now(),
-          timestamp: rtdbServerTimestamp(),
-        });
-      }, { operation: 'markMessageRead', maxRetries: 2, baseDelayMs: 300 });
-
+      socketService.emit('chat-opened', {
+        conversationId,
+        readerUid,
+        messageId,
+        readAt: Date.now(),
+      });
       console.log(`💙 Read receipt sent (💙 Double blue tick): ${messageId}`);
     } catch (error: any) {
       console.error('❌ Error sending read receipt:', error.message);
@@ -533,70 +527,16 @@ export const messageService = {
 
   /**
    * Listen to incoming delivery/read receipts
-   * Receipts are transient - immediately consumed and deleted
+   * Uses Socket.IO events from server
    */
   listenToReceipts(uid: string, callback: (receipt: { type: 'delivered' | 'read', messageId: string, conversationId: string }) => void) {
-    const STALE_RECEIPT_MS = 24 * 60 * 60 * 1000; // 24 hours — receipts are transient and self-cleaning
-    const processedDelivered = new Set<string>();
-    const processedRead = new Set<string>();
-
-    // Helper to process a delivery receipt
-    const processDeliveryReceipt = (key: string, data: any) => {
-      if (processedDelivered.has(key)) return;
-      if (data.deliveredAt && Date.now() - data.deliveredAt > STALE_RECEIPT_MS) {
-        remove(ref(realtimeDb, `receipts/${sanitizePathComponent(uid)}/delivered/${key}`)).catch(() => {});
-        return;
-      }
-      processedDelivered.add(key);
-      callback({ type: 'delivered', messageId: key, conversationId: data.conversationId });
-      remove(ref(realtimeDb, `receipts/${sanitizePathComponent(uid)}/delivered/${key}`)).catch(() => {});
-    };
-
-    // Helper to process a read receipt
-    const processReadReceipt = (key: string, data: any) => {
-      if (processedRead.has(key)) return;
-      if (data.readAt && Date.now() - data.readAt > STALE_RECEIPT_MS) {
-        remove(ref(realtimeDb, `receipts/${sanitizePathComponent(uid)}/read/${key}`)).catch(() => {});
-        return;
-      }
-      processedRead.add(key);
-      callback({ type: 'read', messageId: key, conversationId: data.conversationId });
-      remove(ref(realtimeDb, `receipts/${sanitizePathComponent(uid)}/read/${key}`)).catch(() => {});
-    };
-
-    // Catch-up: fetch any receipts that arrived while the listener was detached
-    const deliveredRef = ref(realtimeDb, `receipts/${sanitizePathComponent(uid)}/delivered`);
-    get(deliveredRef).then((snap) => {
-      if (!snap.exists()) return;
-      const children = snap.val();
-      if (!children || typeof children !== 'object') return;
-      Object.entries(children).forEach(([key, data]) => processDeliveryReceipt(key, data as any));
-    }).catch(() => {});
-
-    const readRef = ref(realtimeDb, `receipts/${sanitizePathComponent(uid)}/read`);
-    get(readRef).then((snap) => {
-      if (!snap.exists()) return;
-      const children = snap.val();
-      if (!children || typeof children !== 'object') return;
-      Object.entries(children).forEach(([key, data]) => processReadReceipt(key, data as any));
-    }).catch(() => {});
-
-    // Listen to delivery receipts (sanitize UID for RTDB path)
-    const unsubDelivered = onChildAdded(deliveredRef, (snapshot) => {
-      const data = snapshot.val();
-      if (!data) return;
-      processDeliveryReceipt(snapshot.key!, data);
-    }, (err) => {
-      console.error('❌ Error listening to delivery receipts:', err);
+    // Socket.IO delivers receipts in real-time
+    const unsubDelivered = socketService.on('message-delivered', (data: { messageId: string; conversationId: string; deliveredAt: number }) => {
+      callback({ type: 'delivered', messageId: data.messageId, conversationId: data.conversationId });
     });
 
-    // Listen to read receipts (sanitize UID for RTDB path)
-    const unsubRead = onChildAdded(readRef, (snapshot) => {
-      const data = snapshot.val();
-      if (!data) return;
-      processReadReceipt(snapshot.key!, data);
-    }, (err) => {
-      console.error('❌ Error listening to read receipts:', err);
+    const unsubRead = socketService.on('message-read', (data: { messageId: string; conversationId: string; readAt: number }) => {
+      callback({ type: 'read', messageId: data.messageId, conversationId: data.conversationId });
     });
 
     return () => {
@@ -634,7 +574,7 @@ export const messageService = {
 
   /**
    * Mark all messages as read in a conversation
-   * Sends read receipts via RTDB transient pipe - no Firestore storage
+   * Uses Socket.IO — server relays bulk read receipt to sender
    */
   async markAllMessagesAsRead(
     conversationId: string,
@@ -646,69 +586,57 @@ export const messageService = {
       const { loadMessages } = await import('../sqliteMessageStore');
       const localMessages = await loadMessages(readerUid, conversationId);
 
-      // Send read receipts for each unread message from the other person
-      const receiptsToSend = localMessages.filter(
+      // Find unread messages from the other person
+      const unreadMessages = localMessages.filter(
         (m: any) => m.senderId !== readerUid && m.status !== 'read'
       );
 
-      for (const msg of receiptsToSend) {
-        const receiptRef = ref(realtimeDb, `receipts/${sanitizePathComponent(senderUid)}/read/${msg.id}`);
-        await set(receiptRef, {
-          messageId: msg.id,
-          conversationId,
-          readAt: Date.now(),
-          timestamp: rtdbServerTimestamp(),
-        });
-      }
+      if (unreadMessages.length === 0) return;
 
-      console.log(`💙 Sent ${receiptsToSend.length} read receipts for conversation ${conversationId}`);
+      // Send batch read receipt via Socket.IO
+      socketService.emit('chat-opened', {
+        conversationId,
+        readerUid,
+        lastReadMessageId: unreadMessages[unreadMessages.length - 1]?.id,
+        readAt: Date.now(),
+      });
+
+      console.log(`💙 Sent read receipt for ${unreadMessages.length} messages in conversation ${conversationId}`);
     } catch (error: any) {
       console.error('❌ Error sending read receipts:', error.message);
     }
   },
 
   /**
-   * Listen to incoming messages (Pipe Model)
-   * Recipient receives the message and IMMEDIATELY deletes it from RTDB
+   * Listen to incoming messages via Socket.IO
+   * Server relays encrypted messages to recipient in real-time
    */
   listenToIncomingMessages(uid: string, callback: (message: any) => void) {
-    const deliveryRef = ref(realtimeDb, `delivery/${sanitizePathComponent(uid)}`);
     const processedIds = new Set<string>();
 
-    // Catch-up: fetch any messages that arrived while the listener was detached
-    get(deliveryRef).then((snapshot) => {
-      if (!snapshot.exists()) return;
-      const children = snapshot.val();
-      if (!children || typeof children !== 'object') return;
-      Object.entries(children).forEach(([key, data]) => {
-        if (processedIds.has(key)) return;
-        processedIds.add(key);
-        Promise.resolve(callback({ id: key, ...(data as any) })).catch(() => {});
-        // Delete after processing
-        remove(ref(realtimeDb, `delivery/${sanitizePathComponent(uid)}/${key}`))
-          .then(() => console.log(`🗑️ Message ${key} wiped from server after catch-up`))
-          .catch(() => {});
-      });
-    }).catch(() => {});
+    const unsubscribe = socketService.on('new-message', (data: {
+      messageId: string;
+      fromUid: string;
+      toUid: string;
+      content: string;
+      hmac?: string;
+      mediaUrl?: string | null;
+      messageType: string;
+      timestamp: string;
+      status: string;
+      replyToId?: string;
+      replyToContent?: string;
+      replyToSender?: string;
+    }) => {
+      if (data.toUid !== uid) return;
+      if (processedIds.has(data.messageId)) return;
+      processedIds.add(data.messageId);
 
-    // Use onChildAdded so we get each new message one by one
-    const unsubscribe = onChildAdded(deliveryRef, (snapshot) => {
-      const data = snapshot.val();
-      if (!data) return;
-      const key = snapshot.key!;
-      if (processedIds.has(key)) return;
-      processedIds.add(key);
-
-      // 1. Trigger the callback for the UI/Store (may be async)
+      // Deliver to callback — server has already stored in PostgreSQL
       Promise.resolve(callback({
-        id: key,
+        id: data.messageId,
         ...data
       })).catch(() => {});
-
-      // 2. IMMEDIATELY DELETE from server
-      remove(ref(realtimeDb, `delivery/${sanitizePathComponent(uid)}/${key}`))
-        .then(() => console.log(`🗑️ Message ${key} wiped from server after delivery`))
-        .catch(() => {});
     });
 
     return unsubscribe;

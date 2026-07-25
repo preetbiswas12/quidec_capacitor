@@ -4,6 +4,9 @@ import { App as CapacitorApp } from '@capacitor/app';
 import { toast } from 'sonner';
 import services, { sanitizePathComponent } from '../../utils/firebaseServices';
 const { messageService, authService, presenceService, friendRequestService, typingService, userService, groupService, statusService, callService, conversationService } = services;
+import { ensureServerAuth, clearServerToken } from '../../utils/services/serverAuthService';
+import { socketMessageService } from '../../utils/services/socketMessageService';
+import { useSocketConnection } from '../../utils/hooks/useSocketConnection';
 import { getCustomUsernameByFirebaseUid } from '../../utils/services/shared';
 import { getDoc, doc, query, collection, where, getDocs, updateDoc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, auth } from '../../utils/firebase';
@@ -349,6 +352,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [syncProgress, setSyncProgress] = useState<{ sent: number; total: number } | null>(null);
+
+  // ─── Socket.IO Server Auth ────────────────────────────────────────────────
+  const [serverToken, setServerToken] = useState<string | null>(() => {
+    return localStorage.getItem('authToken');
+  });
+  const socketConnection = useSocketConnection(serverToken);
+
+  // Sync Socket.IO connection state with AppContext isConnected
+  useEffect(() => {
+    if (socketConnection.connected) {
+      setIsConnected(true);
+      setIsReconnecting(false);
+    } else if (socketConnection.reconnecting) {
+      setIsReconnecting(true);
+    }
+  }, [socketConnection.connected, socketConnection.reconnecting]);
 
   // Internal: Firebase Auth UID (e.g. "3tMFJtJK...") — used ONLY for Firestore paths
   // that require auth UID (friendships, subcollection rules), NEVER for display.
@@ -1459,6 +1478,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
         console.warn('⚠️ Notification init failed (non-fatal):', err);
       }
 
+      // 0.0.0 Server Auth — obtain JWT for Socket.IO connection
+      try {
+        const token = await ensureServerAuth();
+        if (token) {
+          setServerToken(token);
+          console.log('✅ Server JWT obtained — Socket.IO connection will initialize');
+          // Initialize socket message service with current user
+          socketMessageService.init(uid);
+        } else {
+          console.warn('⚠️ Server auth failed — Socket.IO messaging unavailable');
+        }
+      } catch (err) {
+        console.warn('⚠️ Server auth init failed (non-fatal):', err);
+      }
+
       // 0.0.1 Web push fallback: on web, fcm.js exits early — use Firebase Messaging SDK
       if (!(window as any).Capacitor?.isNativePlatform?.()) {
         try {
@@ -1990,6 +2024,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       chatMessageListenersRef.current = {};
       // Mark offline on cleanup (logout, navigate away)
       presenceService.setUserOffline(uid);
+      // Cleanup Socket.IO message service
+      socketMessageService.destroy();
+      clearServerToken();
     };
   }, [currentUser, isOnboarded, navigate]);
 
@@ -2381,26 +2418,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      // 3. Send via offline-aware sender (queues if offline, sends if online)
+      // 3. Send via Socket.IO (falls back to offline queue if disconnected)
       console.log(`📤 sendMessage: from=${myId} to=${toUid} chatId=${chatId}`);
-      const result = await sendMessageWhenAvailable(currentUser.userId, toUid, content, {
-        messageType: type as 'text' | 'image' | 'video' | 'audio' | 'document' | 'link',
-        mediaUrl: finalImageUrl,
-        messageId: msgId,
-        replyToId: extra?.replyToId,
-        replyToContent: extra?.replyToContent,
-        replyToSender: extra?.replyToSender,
-        expiresAt: msg.expiresAt,
-        keyVersion: await getKeyVersion(),
-        timestamp: sharedTimestamp,
-        totalChunks: finalTotalChunks,
-      });
-
-      if (result.status === 'queued') {
-        console.log(`📴 Message queued for offline delivery (${result.messageId})`);
-        toast.info('Message will be sent when you\'re back online');
-      } else {
-        console.log('📤 Message delivered via RTDB transient pipe');
+      try {
+        await socketMessageService.sendMessage({
+          to: toUid,
+          content,
+          messageType: type as string,
+          mediaId: finalImageUrl || undefined,
+          replyToId: extra?.replyToId,
+          tempId: msgId,
+          conversationId: chatId,
+        });
+        console.log('📤 Message sent via Socket.IO');
         // Update status from 'sending' to 'sent'
         setMessages((prev) => ({
           ...prev,
@@ -2408,20 +2438,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
             m.id === msgId ? { ...m, status: 'sent' as const } : m
           ),
         }));
-      }
-
-      // 4. Push notification to recipient via Render FCM relay (fire-and-forget)
-      const notifyUrl = import.meta.env.VITE_NOTIFY_URL;
-      if (notifyUrl && result.status === 'sent') {
-        const senderName = currentUser.name || 'Someone';
-        const notifyType = (type === 'image' || type === 'video' || type === 'audio' || type === 'document')
-          ? type
-          : 'text';
-        fetch(`${notifyUrl}/notify`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ to: toUid, fromName: senderName, type: notifyType, conversationId: chatId }),
-        }).catch(() => {});
+      } catch (err) {
+        console.error('❌ Socket.IO send failed, queuing offline:', err);
+        // Fall back to offline queue
+        const result = await sendMessageWhenAvailable(currentUser.userId, toUid, content, {
+          messageType: type as 'text' | 'image' | 'video' | 'audio' | 'document' | 'link',
+          mediaUrl: finalImageUrl,
+          messageId: msgId,
+          replyToId: extra?.replyToId,
+          replyToContent: extra?.replyToContent,
+          replyToSender: extra?.replyToSender,
+          expiresAt: msg.expiresAt,
+          keyVersion: await getKeyVersion(),
+          timestamp: sharedTimestamp,
+          totalChunks: finalTotalChunks,
+        });
+        if (result.status === 'queued') {
+          console.log(`📴 Message queued for offline delivery (${result.messageId})`);
+          toast.info('Message will be sent when you\'re back online');
+        }
       }
     },
     [currentUser, groups, sendGroupMessage]

@@ -2,16 +2,14 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import type { ReactNode } from 'react';
 import { useParams, useNavigate } from 'react-router';
 import {
-  PhoneOff, Mic, MicOff, Volume2, VolumeX, Video, MessageSquare, Users, MoreVertical, RefreshCw
+  PhoneOff, Mic, MicOff, Volume2, VolumeX, Video, MessageSquare, Users, MoreVertical
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useApp } from '../context/AppContext';
 import Avatar from './Avatar';
-import services from '../../utils/firebaseServices';
-import { getRTCConfig } from '../../utils/iceServers';
+import { useSocketCall } from '../../utils/hooks/useSocketCall';
 
 const MAX_RECONNECT_ATTEMPTS = 5;
-const RECONNECT_BASE_DELAY = 1000;
 
 export default function VoiceCallScreen() {
   const { id: contactId } = useParams<{ id: string }>();
@@ -29,18 +27,25 @@ export default function VoiceCallScreen() {
     about: currentUser.about || 'Available'
   } as any : null);
 
-  const [callState, setCallState] = useState<'calling' | 'connected' | 'reconnecting' | 'ended'>('calling');
+  const {
+    activeCall,
+    localStream: hookLocalStream,
+    remoteStream,
+    audioMuted,
+    callDuration,
+    initiateCall,
+    acceptCall,
+    rejectCall,
+    endCall: hookEndCall,
+    toggleAudio,
+  } = useSocketCall(currentUser?.userId || '');
+
+  const [callState, setCallState] = useState<'calling' | 'connected' | 'ended'>('calling');
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(false);
   const [duration, setDuration] = useState(0);
-  const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const timerRef = useRef<ReturnType<typeof setInterval>>();
   const navigateTimerRef = useRef<ReturnType<typeof setTimeout>>();
-  const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
-  const localStreamRef = useRef<MediaStream | null>(null);
-  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout>>();
-  const reconnectAttemptRef = useRef(0);
-  const isReconnectingRef = useRef(false);
   const isReceiverRef = useRef(false);
   const callEndedRef = useRef(false);
   const durationRef = useRef(0);
@@ -53,176 +58,56 @@ export default function VoiceCallScreen() {
 
   if (!contact) return null;
 
-  const performIceRestart = useCallback(async () => {
-    const pc = peerConnectionRef.current;
-    if (!pc || !currentUser || callEndedRef.current) return;
+  // Sync call state from hook
+  useEffect(() => {
+    if (!activeCall) return;
 
-    try {
-      const offer = await pc.createOffer({ iceRestart: true });
-      await pc.setLocalDescription(offer);
-      await services.presenceService.sendSignaling(currentUser.userId, contact.id, {
-        type: 'webrtc-offer',
-        offer,
-        callType: 'voice',
-        isRestart: true,
-      });
-    } catch (err) {
-      console.error('ICE restart failed:', err);
-    }
-  }, [currentUser, contact]);
-
-  const handleIceDisconnect = useCallback(() => {
-    if (callEndedRef.current || isReconnectingRef.current) return;
-
-    isReconnectingRef.current = true;
-    setCallState('reconnecting');
-
-    const attempt = reconnectAttemptRef.current + 1;
-    reconnectAttemptRef.current = attempt;
-    setReconnectAttempt(attempt);
-
-    if (attempt > MAX_RECONNECT_ATTEMPTS) {
-      console.warn('Max reconnection attempts reached');
-      callEndedRef.current = true;
+    if (activeCall.status === 'ringing') {
+      setCallState('calling');
+    } else if (activeCall.status === 'connected') {
+      setCallState('connected');
+    } else if (activeCall.status === 'ended') {
       setCallState('ended');
-      clearInterval(timerRef.current);
-      if (currentUser && contactId) {
-        saveCallRecord(contactId, 'voice', isReceiverRef.current ? 'incoming' : 'outgoing', durationRef.current).catch(() => {});
+      if (!callEndedRef.current) {
+        callEndedRef.current = true;
+        clearInterval(timerRef.current);
+        if (currentUser && contactId) {
+          saveCallRecord(contactId, 'voice', isReceiverRef.current ? 'incoming' : 'outgoing', durationRef.current).catch(() => {});
+        }
+        navigateTimerRef.current = setTimeout(() => navigate(-1), 1500);
       }
-      navigateTimerRef.current = setTimeout(() => navigate(-1), 2000);
-      return;
     }
+  }, [activeCall?.status]);
 
-    const delay = RECONNECT_BASE_DELAY * Math.pow(2, attempt - 1);
-    console.log(`Reconnecting in ${delay}ms (attempt ${attempt}/${MAX_RECONNECT_ATTEMPTS})`);
+  // Sync duration from hook
+  useEffect(() => {
+    durationRef.current = callDuration;
+    setDuration(callDuration);
+  }, [callDuration]);
 
-    reconnectTimeoutRef.current = setTimeout(() => {
-      isReconnectingRef.current = false;
-      performIceRestart();
-    }, delay);
-  }, [currentUser, contactId, contact, navigate, performIceRestart, saveCallRecord]);
+  // Sync audio mute state from hook
+  useEffect(() => {
+    setIsMuted(audioMuted);
+  }, [audioMuted]);
 
-  const initializeCall = useCallback(async () => {
+  // Start the call on mount
+  useEffect(() => {
     if (!contact || !currentUser) return;
 
     const params = new URLSearchParams(window.location.search || window.location.hash.split('?')[1]);
     const isReceiver = params.get('received') === 'true';
     isReceiverRef.current = isReceiver;
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
-      
-      localStreamRef.current = stream;
-
-      const peerConnection = new RTCPeerConnection(getRTCConfig());
-      peerConnectionRef.current = peerConnection;
-
-      stream.getTracks().forEach(track => {
-        peerConnection.addTrack(track, stream);
-      });
-
-      peerConnection.onicecandidate = (event) => {
-        if (event.candidate && !callEndedRef.current) {
-          services.presenceService.sendSignaling(currentUser.userId, contact.id, {
-            type: 'webrtc-candidate',
-            candidate: event.candidate,
-          });
-        }
-      };
-
-      peerConnection.onconnectionstatechange = () => {
-        const state = peerConnection.connectionState;
-        if (state === 'connected') {
-          setCallState('connected');
-          reconnectAttemptRef.current = 0;
-          isReconnectingRef.current = false;
-        }
-      };
-
-      peerConnection.oniceconnectionstatechange = () => {
-        const iceState = peerConnection.iceConnectionState;
-        if (iceState === 'connected' || iceState === 'completed') {
-          setCallState('connected');
-          reconnectAttemptRef.current = 0;
-          isReconnectingRef.current = false;
-        } else if (iceState === 'disconnected') {
-          console.warn('ICE connection disconnected');
-          handleIceDisconnect();
-        } else if (iceState === 'failed') {
-          console.error('ICE connection failed');
-          handleIceDisconnect();
-        }
-      };
-
-      if (!isReceiver) {
-        console.log('Creating WebRTC offer as caller...');
-        const offer = await peerConnection.createOffer();
-        await peerConnection.setLocalDescription(offer);
-
-        await services.presenceService.sendSignaling(currentUser.userId, contact.id, {
-          type: 'webrtc-offer',
-          offer: offer,
-          callType: 'voice'
-        });
-      } else {
-        console.log('Waiting for incoming WebRTC offer as receiver...');
-      }
-    } catch (err) {
-      console.error('Failed to initialize call:', err);
-      setCallState('ended');
+    if (isReceiver && activeCall?.callId) {
+      acceptCall(activeCall.callId);
+    } else {
+      initiateCall(contact.id, 'voice');
     }
-  }, [contact, currentUser, handleIceDisconnect]);
-
-  useEffect(() => {
-    if (!contact || !currentUser) return;
-
-    initializeCall();
-
-    const unsubscribeSignaling = services.presenceService.listenToSignaling(currentUser.userId, async (data) => {
-      if (data.fromUid !== contact.id || callEndedRef.current) return;
-
-      try {
-        if (data.type === 'webrtc-answer' && peerConnectionRef.current) {
-          await peerConnectionRef.current.setRemoteDescription(new RTCSessionDescription(data.answer));
-        } else if (data.type === 'webrtc-offer' && peerConnectionRef.current) {
-          await peerConnectionRef.current.setRemoteDescription(new RTCSessionDescription(data.offer));
-          const answer = await peerConnectionRef.current.createAnswer();
-          await peerConnectionRef.current.setLocalDescription(answer);
-          await services.presenceService.sendSignaling(currentUser.userId, contact.id, {
-            type: 'webrtc-answer',
-            answer: answer
-          });
-        } else if (data.type === 'webrtc-candidate' && peerConnectionRef.current && data.candidate) {
-          try {
-            await peerConnectionRef.current.addIceCandidate(new RTCIceCandidate(data.candidate));
-          } catch (err) {
-            console.warn('Failed to add ICE candidate:', err);
-          }
-        }
-      } catch (err) {
-        console.error('Error handling WebRTC signaling:', err);
-      }
-    });
 
     return () => {
-      unsubscribeSignaling();
-      if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       if (navigateTimerRef.current) clearTimeout(navigateTimerRef.current);
-      if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach(track => track.stop());
-      }
-      if (peerConnectionRef.current) {
-        peerConnectionRef.current.close();
-      }
     };
-  }, [contact, currentUser, initializeCall]);
+  }, [contact?.id, currentUser?.userId]);
 
   useEffect(() => {
     if (callState === 'connected') {
@@ -238,12 +123,7 @@ export default function VoiceCallScreen() {
   };
 
   const toggleMute = () => {
-    if (localStreamRef.current) {
-      localStreamRef.current.getAudioTracks().forEach(track => {
-        track.enabled = isMuted;
-      });
-    }
-    setIsMuted(!isMuted);
+    toggleAudio();
   };
 
   const toggleSpeaker = () => {
@@ -254,7 +134,8 @@ export default function VoiceCallScreen() {
     callEndedRef.current = true;
     setCallState('ended');
     clearInterval(timerRef.current);
-    if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
+
+    hookEndCall();
 
     if (currentUser && contactId) {
       saveCallRecord(contactId, 'voice', isReceiverRef.current ? 'incoming' : 'outgoing', durationRef.current).catch(() => {});
@@ -306,7 +187,7 @@ export default function VoiceCallScreen() {
         <div className="flex flex-col items-center gap-4 mt-8">
           {/* Animated rings */}
           <div className="relative flex items-center justify-center">
-            {(callState === 'calling' || callState === 'reconnecting') && (
+            {callState === 'calling' && (
               <>
                 {[1, 2, 3].map(i => (
                   <motion.div
@@ -363,36 +244,6 @@ export default function VoiceCallScreen() {
                   ))}
                 </motion.div>
               )}
-              {callState === 'reconnecting' && (
-                <motion.div
-                  key="reconnecting"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  className="flex items-center justify-center gap-2 mt-2"
-                >
-                  <motion.div
-                    animate={{ rotate: 360 }}
-                    transition={{ duration: 1, repeat: Infinity, ease: 'linear' }}
-                  >
-                    <RefreshCw size={14} className="text-yellow-400" />
-                  </motion.div>
-                  <span className="text-yellow-400" style={{ fontSize: '0.95rem' }}>
-                    Reconnecting... ({reconnectAttempt}/{MAX_RECONNECT_ATTEMPTS})
-                  </span>
-                </motion.div>
-              )}
-              {callState === 'connected' && (
-                <motion.p
-                  key="connected"
-                  initial={{ opacity: 0, y: 5 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  className="text-wa-accent mt-1"
-                  style={{ fontSize: '1.1rem', fontWeight: 500, letterSpacing: '2px' }}
-                >
-                  {formatDuration(duration)}
-                </motion.p>
-              )}
               {callState === 'ended' && (
                 <motion.p
                   key="ended"
@@ -417,23 +268,6 @@ export default function VoiceCallScreen() {
           >
             <div className="w-2 h-2 rounded-full bg-wa-accent animate-pulse" />
             <span className="text-white/80 text-xs">End-to-end encrypted</span>
-          </motion.div>
-        )}
-
-        {/* Reconnecting banner */}
-        {callState === 'reconnecting' && (
-          <motion.div
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            className="flex items-center gap-2 mt-4 bg-yellow-500/20 rounded-full px-4 py-1.5"
-          >
-            <motion.div
-              animate={{ rotate: 360 }}
-              transition={{ duration: 1, repeat: Infinity, ease: 'linear' }}
-            >
-              <RefreshCw size={12} className="text-yellow-400" />
-            </motion.div>
-            <span className="text-yellow-400 text-xs">Connection lost — reconnecting</span>
           </motion.div>
         )}
 

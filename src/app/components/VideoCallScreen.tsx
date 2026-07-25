@@ -5,10 +5,9 @@ import {
   PhoneOff, Mic, MicOff, Video, VideoOff, RotateCcw,
   Volume2, VolumeX, MessageSquare, Users, RefreshCw,
 } from 'lucide-react';
-import { MediaConnection } from 'peerjs';
 import { useApp } from '../context/AppContext';
-import peerService from '../../utils/peerService';
-import firebaseCallManager, { CallSession } from '../../utils/firebaseCallManager';
+import { useSocketCall } from '../../utils/hooks/useSocketCall';
+import { openviduClient } from '../../utils/openviduClient';
 import Avatar from './Avatar';
 
 interface VideoCallScreenProps {
@@ -23,11 +22,26 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
   const { id: routeCallId } = useParams<{ id?: string }>();
   const { id: routeRemoteId } = useParams<{ id: string; }>();
   const navigate = useNavigate();
-  const { currentUser, authUid, contacts, saveCallRecord } = useApp();
+  const { currentUser, contacts, saveCallRecord } = useApp();
 
   const callId = props.callId || routeCallId || `call_${Date.now()}`;
   const remoteUserId = props.remotePeerId || routeRemoteId;
   const isIncoming = props.isIncoming !== undefined ? props.isIncoming : new URLSearchParams(window.location.search).get('received') === 'true';
+
+  const {
+    activeCall,
+    localStream: hookLocalStream,
+    remoteStream,
+    audioMuted: hookAudioMuted,
+    videoOff: hookVideoOff,
+    callDuration,
+    initiateCall,
+    acceptCall,
+    rejectCall,
+    endCall: hookEndCall,
+    toggleAudio,
+    toggleVideo,
+  } = useSocketCall(currentUser?.userId || '');
 
   // State
   const [callState, setCallState] = useState<CallState>('initializing');
@@ -38,26 +52,13 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
   const [showControls, setShowControls] = useState(true);
   const [isFrontCamera, setIsFrontCamera] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [callSessionData, setCallSessionData] = useState<CallSession | null>(null);
-  const [reconnectAttempt, setReconnectAttempt] = useState(0);
-
-  const MAX_RECONNECT_ATTEMPTS = 5;
-  const RECONNECT_BASE_DELAY = 1000;
 
   // Refs
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
-  const localStreamRef = useRef<MediaStream | null>(null);
-  const remoteStreamRef = useRef<MediaStream | null>(null);
-  const peerConnectionRef = useRef<MediaConnection | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval>>();
   const controlsTimerRef = useRef<ReturnType<typeof setTimeout>>();
-  const unsubscribeCallRef = useRef<(() => void) | null>(null);
-  const unsubscribeCallListenerRef = useRef<(() => void) | null>(null);
   const navigateTimerRef = useRef<ReturnType<typeof setTimeout>>();
-  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout>>();
-  const reconnectAttemptRef = useRef(0);
-  const isReconnectingRef = useRef(false);
   const callEndedRef = useRef(false);
   const durationRef = useRef(0);
 
@@ -73,440 +74,160 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
   }, []);
 
   /**
-   * Get local media stream
+   * Sync call state from hook
    */
-  const getLocalStream = useCallback(async (): Promise<MediaStream> => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: {
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-          facingMode: isFrontCamera ? 'user' : 'environment',
-        },
-      });
+  useEffect(() => {
+    if (!activeCall) return;
 
-      localStreamRef.current = stream;
-
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = stream;
-      }
-
-      return stream;
-    } catch (err: any) {
-      const errorMsg = `Failed to access camera/microphone: ${err.message}`;
-      console.error(errorMsg);
-      setErrorMessage(errorMsg);
-      throw err;
+    if (activeCall.status === 'ringing') {
+      setCallState('ringing');
+    } else if (activeCall.status === 'connecting') {
+      setCallState('connecting');
+    } else if (activeCall.status === 'connected') {
+      setCallState('connected');
+    } else if (activeCall.status === 'ended') {
+      setCallState('ended');
     }
-  }, [isFrontCamera]);
+  }, [activeCall?.status]);
 
   /**
-   * Stop all media tracks
+   * Sync duration from hook
    */
-  const stopMediaTracks = useCallback(() => {
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((track) => {
-        track.stop();
-      });
-      localStreamRef.current = null;
+  useEffect(() => {
+    durationRef.current = callDuration;
+    setDuration(callDuration);
+  }, [callDuration]);
+
+  /**
+   * Sync audio/video mute state from hook
+   */
+  useEffect(() => {
+    setIsMuted(hookAudioMuted);
+  }, [hookAudioMuted]);
+
+  useEffect(() => {
+    setIsCameraOff(hookVideoOff);
+  }, [hookVideoOff]);
+
+  /**
+   * Bind local stream to video element
+   */
+  useEffect(() => {
+    if (hookLocalStream && localVideoRef.current) {
+      localVideoRef.current.srcObject = hookLocalStream;
     }
+  }, [hookLocalStream]);
 
-    if (remoteStreamRef.current) {
-      remoteStreamRef.current.getTracks().forEach((track) => {
-        track.stop();
-      });
-      remoteStreamRef.current = null;
+  /**
+   * Bind remote stream to video element
+   */
+  useEffect(() => {
+    if (remoteStream && remoteVideoRef.current) {
+      remoteVideoRef.current.srcObject = remoteStream;
     }
-  }, []);
+  }, [remoteStream]);
 
-  const attemptReconnect = useCallback(async () => {
-    if (callEndedRef.current || isReconnectingRef.current) return;
+  /**
+   * Handle call ended — save record and navigate back
+   */
+  useEffect(() => {
+    if (callState === 'ended' && !callEndedRef.current) {
+      callEndedRef.current = true;
+      if (currentUser && remoteUserId) {
+        saveCallRecord(remoteUserId, 'video', isIncoming ? 'incoming' : 'outgoing', durationRef.current).catch(() => {});
+      }
+      if (timerRef.current) clearInterval(timerRef.current);
+      if (controlsTimerRef.current) clearTimeout(controlsTimerRef.current);
+      if (navigateTimerRef.current) clearTimeout(navigateTimerRef.current);
+      navigateTimerRef.current = setTimeout(() => navigate(-1), 2000);
+    }
+  }, [callState]);
 
-    isReconnectingRef.current = true;
-    setCallState('reconnecting');
-
-    const attempt = reconnectAttemptRef.current + 1;
-    reconnectAttemptRef.current = attempt;
-    setReconnectAttempt(attempt);
-
-    if (attempt > MAX_RECONNECT_ATTEMPTS) {
-      console.warn('Max reconnection attempts reached');
-      setErrorMessage('Connection lost. Please try again.');
+  /**
+   * Start the call on mount
+   */
+  useEffect(() => {
+    if (!currentUser || !remoteUserId) {
+      setErrorMessage('Missing user information');
       setCallState('error');
       return;
     }
 
-    const delay = RECONNECT_BASE_DELAY * Math.pow(2, attempt - 1);
-    console.log(`PeerJS reconnecting in ${delay}ms (attempt ${attempt}/${MAX_RECONNECT_ATTEMPTS})`);
-
-    reconnectTimerRef.current = setTimeout(async () => {
-      try {
-        const peer = peerService.getInstance();
-        if (peer && !peer.destroyed) {
-          if (!peer.open) {
-            peer.reconnect();
-          }
-          isReconnectingRef.current = false;
-        } else {
-          isReconnectingRef.current = false;
-          attemptReconnect();
-        }
-      } catch (err) {
-        console.error('Reconnection failed:', err);
-        isReconnectingRef.current = false;
-        attemptReconnect();
-      }
-    }, delay);
-  }, []);
-
-  /**
-   * Initialize PeerJS and listen for incoming calls (receiver only)
-   */
-  const setupPeerListener = useCallback(() => {
-    try {
-      if (!isIncoming) return;
-
-      unsubscribeCallListenerRef.current = peerService.onIncomingCall(
-        (incomingCall: MediaConnection) => {
-          console.log(`📱 Incoming call from ${incomingCall.peer}`);
-          peerConnectionRef.current = incomingCall;
-
-          incomingCall.on('stream', (remoteStream: MediaStream) => {
-            console.log('🎬 Remote stream received');
-            remoteStreamRef.current = remoteStream;
-            if (remoteVideoRef.current) {
-              remoteVideoRef.current.srcObject = remoteStream;
-            }
-            setCallState('connected');
-          });
-
-          incomingCall.on('error', (err) => {
-            console.error('Incoming call error:', err);
-            setErrorMessage(`Call error: ${err.message}`);
-            setCallState('error');
-          });
-
-          incomingCall.on('close', () => {
-            console.log('Incoming call closed');
-            handleEndCall();
-          });
-
-          const pc = (incomingCall as any).peerConnection;
-          if (pc) {
-            pc.oniceconnectionstatechange = () => {
-              const iceState = pc.iceConnectionState;
-              if (iceState === 'disconnected' || iceState === 'failed') {
-                console.warn('ICE state:', iceState);
-                attemptReconnect();
-              } else if (iceState === 'connected' || iceState === 'completed') {
-                reconnectAttemptRef.current = 0;
-                isReconnectingRef.current = false;
-                setCallState('connected');
-              }
-            };
-          }
-        }
-      );
-    } catch (err) {
-      console.error('Failed to setup peer listener:', err);
+    if (isIncoming && activeCall?.callId) {
+      acceptCall(activeCall.callId);
+    } else if (!isIncoming) {
+      initiateCall(remoteUserId, 'video');
     }
-  }, [isIncoming]);
 
-  /**
-   * Initialize call as caller
-   */
-  const initializeOutgoingCall = useCallback(async () => {
-    try {
-      setCallState('initializing');
-
-      // Initialize PeerJS
-      if (!peerService.isInitialized()) {
-        console.log('Initializing PeerJS...');
-        await peerService.initialize({
-          userId: currentUser?.userId || '',
-          peerId: authUid || undefined,
-          debug: false,
-        });
-      }
-
-      // Get local stream
-      console.log('Getting local media stream...');
-      const localStream = await getLocalStream();
-
-      // Create Firebase call document
-      console.log('Creating call document in Firestore...');
-      await firebaseCallManager.initiateCall(callId, currentUser?.userId ?? '', remoteUserId ?? '', {
-        callerName: currentUser?.name ?? undefined,
-        callerAvatar: currentUser?.avatar ?? undefined,
-        callType: 'video',
-      });
-
-      // Setup Firebase listener to watch for acceptance
-      unsubscribeCallRef.current = firebaseCallManager.listenToCall(
-        callId,
-        async (callData) => {
-          if (!callData) return;
-
-          setCallSessionData(callData);
-
-          if (callData.status === 'accepted') {
-            console.log('✅ Call accepted by receiver');
-            try {
-              setCallState('connecting');
-
-              // Initiate WebRTC call
-              const call = await peerService.initiateCall(remoteUserId ?? '', localStream);
-              peerConnectionRef.current = call;
-
-              call.on('stream', (remoteStream: MediaStream) => {
-                console.log('🎬 Remote stream received');
-                remoteStreamRef.current = remoteStream;
-                if (remoteVideoRef.current) {
-                  remoteVideoRef.current.srcObject = remoteStream;
-                }
-                setCallState('connected');
-                reconnectAttemptRef.current = 0;
-                isReconnectingRef.current = false;
-              });
-
-              const pc = (call as any).peerConnection;
-              if (pc) {
-                pc.oniceconnectionstatechange = () => {
-                  const iceState = pc.iceConnectionState;
-                  if (iceState === 'disconnected' || iceState === 'failed') {
-                    console.warn('ICE state:', iceState);
-                    attemptReconnect();
-                  }
-                };
-              }
-
-              call.on('error', (err) => {
-                console.error('WebRTC call error:', err);
-                setErrorMessage(`WebRTC error: ${err.message}`);
-                setCallState('error');
-              });
-
-              call.on('close', () => {
-                console.log('WebRTC call closed');
-                handleEndCall();
-              });
-            } catch (err: any) {
-              console.error('Failed to establish WebRTC connection:', err);
-              setErrorMessage(err.message);
-              setCallState('error');
-              await firebaseCallManager.endCall(callId);
-              if (currentUser && remoteUserId) {
-                saveCallRecord(remoteUserId, 'video', 'outgoing', 0).catch(() => {});
-              }
-            }
-          } else if (callData.status === 'rejected' || callData.status === 'missed') {
-            console.log('Call rejected or missed');
-            setCallState('ended');
-            handleEndCall();
-          } else if (callData.status === 'ended') {
-            console.log('Call ended by remote user');
-            handleEndCall();
-          }
-        }
-      );
-
-      setCallState('ringing');
-    } catch (err: any) {
-      console.error('Failed to initialize outgoing call:', err);
-      setErrorMessage(err.message);
-      setCallState('error');
-    }
-  }, [callId, currentUser, remoteUserId, getLocalStream]);
-
-  /**
-   * Handle incoming call acceptance
-   */
-  const handleAcceptCall = useCallback(async () => {
-    try {
-      setCallState('initializing');
-
-      // Initialize PeerJS
-      if (!peerService.isInitialized()) {
-        console.log('Initializing PeerJS for receiver...');
-        await peerService.initialize({
-          userId: currentUser?.userId || '',
-          peerId: authUid || undefined,
-          debug: false,
-        });
-      }
-
-      // Get local stream
-      console.log('Getting local media stream...');
-      const localStream = await getLocalStream();
-
-      // Accept call in Firestore
-      console.log('Accepting call...');
-      await firebaseCallManager.acceptCall(callId);
-
-      // Setup to handle incoming WebRTC call
-      peerService.onIncomingCall((incomingCall: MediaConnection) => {
-        console.log(`📱 Incoming WebRTC call from ${incomingCall.peer}`);
-        peerConnectionRef.current = incomingCall;
-
-        // Answer the call
-        peerService.answerCall(incomingCall, localStream).catch((err) => {
-          console.error('Failed to answer call:', err);
-          setErrorMessage(err.message);
-          setCallState('error');
-        });
-
-        incomingCall.on('stream', (remoteStream: MediaStream) => {
-          console.log('🎬 Remote stream received');
-          remoteStreamRef.current = remoteStream;
-          if (remoteVideoRef.current) {
-            remoteVideoRef.current.srcObject = remoteStream;
-          }
-          setCallState('connected');
-        });
-
-        incomingCall.on('error', (err) => {
-          console.error('Incoming call error:', err);
-          setErrorMessage(err.message);
-          setCallState('error');
-        });
-
-        incomingCall.on('close', () => {
-          console.log('Incoming call closed');
-          handleEndCall();
-        });
-      });
-
-      setCallState('connecting');
-    } catch (err: any) {
-      console.error('Failed to accept call:', err);
-      setErrorMessage(err.message);
-      setCallState('error');
-      try {
-        await firebaseCallManager.rejectCall(callId);
-      } catch (rejectErr) {
-        console.error('Failed to reject call:', rejectErr);
-      }
-    }
-  }, [callId, currentUser, getLocalStream]);
+    return () => {
+      if (navigateTimerRef.current) clearTimeout(navigateTimerRef.current);
+    };
+  }, [currentUser?.userId, remoteUserId, isIncoming]);
 
   /**
    * Handle call rejection
    */
-  const handleRejectCall = useCallback(async () => {
-    try {
-      console.log('Rejecting call...');
-      await firebaseCallManager.rejectCall(callId);
-      setCallState('ended');
-      navigate(-1);
-    } catch (err: any) {
-      console.error('Failed to reject call:', err);
+  const handleRejectCall = useCallback(() => {
+    if (activeCall?.callId) {
+      rejectCall(activeCall.callId);
     }
-  }, [callId, navigate]);
+    setCallState('ended');
+    navigate(-1);
+  }, [activeCall?.callId, navigate]);
 
   /**
    * Handle call termination
    */
-  const handleEndCall = useCallback(async () => {
-    try {
-      console.log('Ending call...');
-      callEndedRef.current = true;
-
-      // Close PeerJS connection
-      await peerService.hangUp();
-
-      // Stop media tracks
-      stopMediaTracks();
-
-      // Update Firestore call session
-      await firebaseCallManager.endCall(callId);
-
-      // Save call history record with duration
-      if (currentUser && remoteUserId) {
-        saveCallRecord(remoteUserId, 'video', isIncoming ? 'incoming' : 'outgoing', durationRef.current).catch(() => {});
-      }
-
-      // Cleanup
-      if (timerRef.current) clearInterval(timerRef.current);
-      if (controlsTimerRef.current) clearTimeout(controlsTimerRef.current);
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-      if (navigateTimerRef.current) clearTimeout(navigateTimerRef.current);
-      if (unsubscribeCallRef.current) unsubscribeCallRef.current();
-      if (unsubscribeCallListenerRef.current) unsubscribeCallListenerRef.current();
-
-      setCallState('ended');
-
-      navigateTimerRef.current = setTimeout(() => {
-        navigate(-1);
-      }, 2000);
-    } catch (err) {
-      console.error('Error ending call:', err);
-      navigate(-1);
-    }
-  }, [callId, stopMediaTracks, navigate, currentUser, remoteUserId, isIncoming, saveCallRecord]);
+  const handleEndCall = useCallback(() => {
+    hookEndCall();
+    setCallState('ended');
+  }, [hookEndCall]);
 
   /**
-   * Toggle mute
+   * Toggle mute — delegates to useSocketCall hook
    */
   const toggleMute = useCallback(() => {
-    if (localStreamRef.current) {
-      localStreamRef.current.getAudioTracks().forEach((track) => {
-        track.enabled = isMuted;
-      });
-    }
-    setIsMuted(!isMuted);
-  }, [isMuted]);
+    toggleAudio();
+  }, [toggleAudio]);
 
   /**
-   * Toggle camera
+   * Toggle camera — delegates to useSocketCall hook
    */
-  const toggleCamera = useCallback(() => {
-    if (localStreamRef.current) {
-      localStreamRef.current.getVideoTracks().forEach((track) => {
-        track.enabled = isCameraOff;
-      });
-    }
-    setIsCameraOff(!isCameraOff);
-  }, [isCameraOff]);
+  const handleToggleCamera = useCallback(() => {
+    toggleVideo();
+  }, [toggleVideo]);
 
   /**
-   * Flip camera
+   * Flip camera — replace the video track via OpenVidu publisher
    */
   const handleFlipCamera = useCallback(async () => {
     try {
-      // Stop current video track
-      localStreamRef.current?.getVideoTracks().forEach((track) => track.stop());
-
-      // Get new stream with flipped camera
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const newFacingMode = isFrontCamera ? 'environment' : 'user';
+      const newStream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
           width: { ideal: 640 },
           height: { ideal: 480 },
-          facingMode: !isFrontCamera ? 'user' : 'environment',
+          facingMode: newFacingMode,
         },
       });
 
-      // Only flip state after successful camera access
-      setIsFrontCamera(!isFrontCamera);
-
-      const videoTrack = stream.getVideoTracks()[0];
-      if (peerConnectionRef.current && videoTrack) {
-        const sender = peerConnectionRef.current.peerConnection?.getSenders?.()
-          .find((s: any) => s.track?.kind === 'video');
-        if (sender) {
-          await sender.replaceTrack(videoTrack);
+      const newVideoTrack = newStream.getVideoTracks()[0];
+      if (newVideoTrack) {
+        // Replace track via OpenVidu publisher
+        const publisher = openviduClient.getPublisher();
+        if (publisher) {
+          // Stop old video track
+          const oldTrack = publisher.stream.getMediaStream()?.getVideoTracks()[0];
+          if (oldTrack) oldTrack.stop();
+          // Publish new track
+          publisher.publishTrack(newVideoTrack);
         }
-      }
 
-      // Update local stream
-      localStreamRef.current = stream;
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = stream;
+        if (localVideoRef.current) {
+          localVideoRef.current.srcObject = newStream;
+        }
+        setIsFrontCamera(!isFrontCamera);
       }
     } catch (err) {
       console.error('Failed to flip camera:', err);
@@ -523,31 +244,15 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
   }, []);
 
   /**
-   * Initialize on mount
+   * Cleanup on unmount
    */
   useEffect(() => {
-    if (!currentUser || !remoteUserId) {
-      setErrorMessage('Missing user information');
-      setCallState('error');
-      return;
-    }
-
-    if (isIncoming) {
-      setupPeerListener();
-    } else {
-      initializeOutgoingCall();
-    }
-
     return () => {
-      // Cleanup
-      stopMediaTracks();
-      peerService.destroy();
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (timerRef.current) clearInterval(timerRef.current);
+      if (controlsTimerRef.current) clearTimeout(controlsTimerRef.current);
       if (navigateTimerRef.current) clearTimeout(navigateTimerRef.current);
-      if (unsubscribeCallRef.current) unsubscribeCallRef.current();
-      if (unsubscribeCallListenerRef.current) unsubscribeCallListenerRef.current();
     };
-  }, [currentUser, remoteUserId, isIncoming]);
+  }, []);
 
   /**
    * Start timer when call is connected
@@ -676,7 +381,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
         >
           <motion.button
             whileTap={{ scale: 0.9 }}
-            onClick={handleAcceptCall}
+            onClick={() => activeCall?.callId && acceptCall(activeCall.callId)}
             className="w-16 h-16 bg-wa-accent rounded-full flex items-center justify-center shadow-2xl hover:bg-[#06cf9c] transition-colors"
           >
             <Video size={28} className="text-white" />
@@ -823,22 +528,22 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
         )}
       </AnimatePresence>
 
-      {/* Reconnecting banner */}
-      {callState === 'reconnecting' && (
+      {/* Connecting banner */}
+      {callState === 'connecting' && (
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           className="absolute top-20 left-0 right-0 z-30 flex justify-center"
         >
-          <div className="flex items-center gap-2 bg-yellow-500/20 backdrop-blur-sm rounded-full px-4 py-2">
+          <div className="flex items-center gap-2 bg-wa-accent/20 backdrop-blur-sm rounded-full px-4 py-2">
             <motion.div
               animate={{ rotate: 360 }}
               transition={{ duration: 1, repeat: Infinity, ease: 'linear' }}
             >
-              <RefreshCw size={14} className="text-yellow-400" />
+              <RefreshCw size={14} className="text-wa-accent" />
             </motion.div>
-            <span className="text-yellow-400 text-sm font-medium">
-              Reconnecting... ({reconnectAttempt}/{MAX_RECONNECT_ATTEMPTS})
+            <span className="text-wa-accent text-sm font-medium">
+              Connecting...
             </span>
           </div>
         </motion.div>
@@ -869,7 +574,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
 
               <motion.button
                 whileTap={{ scale: 0.9 }}
-                onClick={toggleCamera}
+                onClick={handleToggleCamera}
                 className={`w-14 h-14 rounded-full flex items-center justify-center transition-colors ${
                   isCameraOff ? 'bg-red-500/80 text-white' : 'bg-white/20 text-white'
                 }`}
