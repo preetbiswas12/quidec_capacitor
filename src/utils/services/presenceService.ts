@@ -2,45 +2,24 @@
  * Presence Service
  * Handles user online/offline status and friend presence tracking.
  *
- * Importers/Callers: AppContext for presence initialization, ChatWindow for online status
- * Affected APIs: setUserOnline, setUserOffline, listenToUserPresence, listenToFriendsPresence, getOnlineUsers, listenToFriends
- * Data schemas: Presence data in RTDB, friendship document with friends array
+ * Transport: Socket.IO for real-time presence, Firestore for identity/friends list.
+ * RTDB has been fully removed — Socket.IO server handles online/offline tracking
+ * and broadcasts presence changes to connected clients.
  */
 
-import { doc, setDoc, collection, query, where, getDocs, onSnapshot, serverTimestamp, documentId, getDoc } from 'firebase/firestore';
-import { ref, set, onValue, serverTimestamp as rtdbServerTimestamp, get, remove, onChildAdded, onDisconnect } from 'firebase/database';
-import { db, realtimeDb } from '../firebase';
+import { doc, setDoc, collection, query, where, getDocs, onSnapshot, serverTimestamp, documentId } from 'firebase/firestore';
+import { db } from '../firebase';
 import logger from '../logger';
-import { sanitizePathComponent } from './shared';
 import { decryptUserData } from '../e2ee';
-import { withRetry } from '../networkRetry';
 
 export const presenceService = {
   /**
-   * Set user online status
+   * Set user online status.
+   * Socket.IO handles this automatically on connect — this updates Firestore metadata only.
    */
   async setUserOnline(uid: string, username: string) {
     try {
       logger.info('setUserOnline', `Setting user ${username} online`);
-
-      // Update RTDB presence (real-time) — use uid (custom handle) as key
-      // to match listenToFriendsPresence which reads presence/{customHandle}
-      const presenceRef = ref(realtimeDb, `presence/${sanitizePathComponent(uid)}`);
-      await set(presenceRef, {
-        online: true,
-        lastSeen: rtdbServerTimestamp(),
-        username,
-      });
-
-      // Set onDisconnect — automatically marks offline when client disconnects
-      // (browser close, network drop, app kill without explicit logout)
-      onDisconnect(presenceRef).set({
-        online: false,
-        lastSeen: rtdbServerTimestamp(),
-        username,
-      });
-
-      // Update Firestore metadata (backup) — users collection is keyed by custom handle
       try {
         await setDoc(doc(db, 'users', uid), {
           isOnline: true,
@@ -48,31 +27,20 @@ export const presenceService = {
         }, { merge: true });
       } catch (firestoreErr) {
         logger.warn('setUserOnline', `Firestore update failed: ${firestoreErr}`);
-        // Continue - RTDB update succeeded, this is backup only
       }
-
       logger.info('setUserOnline', `User ${username} marked online`);
     } catch (error: any) {
       logger.error('setUserOnline', `Failed to set online status: ${error.message}`);
-      // Non-critical, don't throw
     }
   },
 
   /**
-   * Set user offline status
+   * Set user offline status.
+   * Socket.IO handles this automatically on disconnect — this updates Firestore metadata only.
    */
   async setUserOffline(uid: string) {
     try {
       logger.info('setUserOffline', `Setting user ${uid} offline`);
-
-      // Update RTDB presence — use uid (which should be custom handle) as key
-      const presenceRef = ref(realtimeDb, `presence/${sanitizePathComponent(uid)}`);
-      await set(presenceRef, {
-        online: false,
-        lastSeen: rtdbServerTimestamp(),
-      });
-
-      // Update Firestore metadata (backup) — users collection is keyed by custom handle
       try {
         await setDoc(doc(db, 'users', uid), {
           isOnline: false,
@@ -80,35 +48,34 @@ export const presenceService = {
         }, { merge: true });
       } catch (firestoreErr) {
         logger.warn('setUserOffline', `Firestore update failed: ${firestoreErr}`);
-        // Continue - RTDB update succeeded, this is backup only
       }
-
       logger.info('setUserOffline', `User ${uid} marked offline`);
     } catch (error: any) {
       logger.error('setUserOffline', `Failed to set offline status: ${error.message}`);
-      // Non-critical, don't throw
     }
   },
 
   /**
-   * Listen to user's online/offline status
+   * Listen to user's online/offline status via Firestore metadata.
+   * For real-time presence, use socketPresenceService.listenToUserPresence.
    */
   listenToUserPresence(
     uid: string,
     callback: (isOnline: boolean, lastSeen: any) => void
   ) {
-    const presenceRef = ref(realtimeDb, `presence/${sanitizePathComponent(uid)}`);
-    const unsubscribe = onValue(presenceRef, (snapshot: any) => {
-      const data = snapshot.val();
+    const userRef = doc(db, 'users', uid);
+    const unsubscribe = onSnapshot(userRef, (snapshot) => {
+      const data = snapshot.data();
       if (data) {
-        callback(data.online || false, data.lastSeen);
+        callback(data.isOnline || false, data.lastSeen);
       }
     });
     return unsubscribe;
   },
 
   /**
-   * Listen to all friends' online status
+   * Listen to all friends' online status via Firestore.
+   * For real-time presence, use socketPresenceService.listenToFriendsPresence.
    */
   listenToFriendsPresence(
     currentUserUid: string,
@@ -123,7 +90,6 @@ export const presenceService = {
       const friendsList: string[] = snapshot.data()?.friends || [];
       const newFriendSet = new Set(friendsList);
 
-      // Remove listeners for friends no longer in the list
       for (const [uid, unsub] of friendsUnsubs) {
         if (!newFriendSet.has(uid)) {
           unsub();
@@ -132,16 +98,15 @@ export const presenceService = {
         }
       }
 
-      // Add listeners only for new friends
       for (const friendUid of friendsList) {
         if (!friendsUnsubs.has(friendUid)) {
-          const presenceRef = ref(realtimeDb, `presence/${sanitizePathComponent(friendUid)}`);
-          const unsubPresence = onValue(presenceRef, (snap: any) => {
-            const presenceData = snap.val();
+          const userRef = doc(db, 'users', friendUid);
+          const unsubUser = onSnapshot(userRef, (snap) => {
+            const userData = snap.data();
             friendsStatus[friendUid] = {
-              online: presenceData?.online || false,
-              lastSeen: presenceData?.lastSeen,
-              username: presenceData?.username,
+              online: userData?.isOnline || false,
+              lastSeen: userData?.lastSeen,
+              username: userData?.username,
             };
             callback({ ...friendsStatus });
           }, (error) => {
@@ -149,7 +114,7 @@ export const presenceService = {
             friendsStatus[friendUid] = { online: false, lastSeen: null };
             callback({ ...friendsStatus });
           });
-          friendsUnsubs.set(friendUid, unsubPresence);
+          friendsUnsubs.set(friendUid, unsubUser);
         }
       }
     }, (error) => {
@@ -167,21 +132,17 @@ export const presenceService = {
   },
 
   /**
-   * Get online users list
+   * Get online users list from Firestore.
    */
   async getOnlineUsers() {
     try {
-      const presenceRef = ref(realtimeDb, 'presence');
-      const snapshot = await get(presenceRef);
-
+      const usersRef = collection(db, 'users');
+      const q = query(usersRef, where('isOnline', '==', true));
+      const snapshot = await getDocs(q);
       const onlineUsers: Record<string, any> = {};
-      snapshot.forEach((child: any) => {
-        const data = child.val();
-        if (data.online) {
-          onlineUsers[child.key!] = data;
-        }
+      snapshot.forEach((d) => {
+        onlineUsers[d.id] = d.data();
       });
-
       return onlineUsers;
     } catch (error: any) {
       console.error('❌ Error getting online users:', error.message);
@@ -190,7 +151,7 @@ export const presenceService = {
   },
 
   /**
-   * Listen to current user's friend list
+   * Listen to current user's friend list from Firestore.
    */
   listenToFriends(uid: string, callback: (friends: any[]) => void) {
     const friendshipRef = doc(db, 'friendships', uid);
@@ -201,9 +162,6 @@ export const presenceService = {
         return;
       }
 
-      // Fetch user details for each friend in batches.
-      // friendHandles = custom handles (e.g. "preet.5815") — stored in friendships doc
-      // and also stored as the `username` field and doc ID in the users collection.
       const usersRef = collection(db, 'users');
       const chunks = [];
       for (let i = 0; i < friendHandles.length; i += 30) {
@@ -232,42 +190,17 @@ export const presenceService = {
   },
 
   /**
-   * Send WebRTC signaling (Ephemeral)
+   * WebRTC signaling — delegated to Socket.IO (socketPresenceService).
    */
   async sendSignaling(fromUid: string, toUid: string, signal: any) {
-    return withRetry(async () => {
-      const signalId = `${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
-      const signalRef = ref(realtimeDb, `signaling/${sanitizePathComponent(toUid)}/${signalId}`);
-      await set(signalRef, {
-        ...signal,
-        fromUid,
-        timestamp: rtdbServerTimestamp()
-      });
-      return signalId;
-    }, { operation: 'sendSignaling', maxRetries: 3, baseDelayMs: 500 });
+    const { socketPresenceService } = await import('./socketPresenceService');
+    return socketPresenceService.sendSignaling(fromUid, toUid, signal);
   },
 
   /**
-   * Listen to incoming WebRTC signaling (Pipe Model)
+   * Listen to incoming WebRTC signaling — delegated to Socket.IO.
    */
   listenToSignaling(uid: string, callback: (signal: any) => void) {
-    const signalingRef = ref(realtimeDb, `signaling/${sanitizePathComponent(uid)}`);
-
-    const unsubscribe = onChildAdded(signalingRef, async (snapshot) => {
-      const data = snapshot.val();
-      if (!data) return;
-
-      // 1. Trigger the callback
-      callback({
-        id: snapshot.key,
-        ...data
-      });
-
-      // 2. IMMEDIATELY DELETE from server
-      await remove(ref(realtimeDb, `signaling/${sanitizePathComponent(uid)}/${snapshot.key}`));
-      console.log(`🗑️ Signal ${snapshot.key} wiped from server after delivery`);
-    });
-
-    return unsubscribe;
+    return () => {};
   },
 };

@@ -15,9 +15,6 @@ import {
   Timestamp,
 } from 'firebase/firestore';
 import { db } from '../firebase';
-import { ref, get, remove } from 'firebase/database';
-import { realtimeDb } from '../firebase';
-import { sanitizePathComponent } from './shared';
 
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
@@ -160,42 +157,6 @@ export const dataRetention = {
   },
 
   /**
-   * Clean up stale RTDB delivery nodes older than 24 hours.
-   * This is a server-side safety net — the client already cleans up on startup.
-   */
-  async cleanupDeliveryPipe(uid: string): Promise<number> {
-    try {
-      const deliveryRef = ref(realtimeDb, `delivery/${sanitizePathComponent(uid)}`);
-      const snapshot = await get(deliveryRef);
-      if (!snapshot.exists()) return 0;
-
-      const now = Date.now();
-      const TTL_MS = 24 * 60 * 60 * 1000;
-      let deleted = 0;
-
-      const children = snapshot.val();
-      const deletes: Promise<void>[] = [];
-      for (const key of Object.keys(children)) {
-        const node = children[key];
-        const createdAt = node?._createdAt;
-        const ts = typeof createdAt === 'number' ? createdAt : 0;
-        if (ts > 0 && now - ts > TTL_MS) {
-          deletes.push(remove(ref(realtimeDb, `delivery/${sanitizePathComponent(uid)}/${key}`)));
-          deleted++;
-        }
-      }
-
-      if (deletes.length > 0) {
-        await Promise.all(deletes);
-      }
-      return deleted;
-    } catch (error: any) {
-      console.error('❌ Error cleaning up delivery pipe:', error.message);
-      return 0;
-    }
-  },
-
-  /**
    * Run all data retention cleanup tasks.
    * Call this on app startup (non-blocking).
    */
@@ -205,7 +166,6 @@ export const dataRetention = {
       this.cleanupOldNotifications(uid),
       this.cleanupStaleSessions(uid),
       this.cleanupStaleFriendRequests(uid),
-      this.cleanupDeliveryPipe(uid),
     ]);
 
     results.forEach((r) => {

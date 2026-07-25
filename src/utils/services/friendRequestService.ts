@@ -20,8 +20,7 @@ import {
   serverTimestamp,
   Timestamp,
 } from 'firebase/firestore';
-import { ref, set, remove } from 'firebase/database';
-import { db, realtimeDb } from '../firebase';
+import { db } from '../firebase';
 import { sanitizePathComponent } from './shared';
 import { friendRequestLimiter } from '../validators';
 import { decryptUserData } from '../e2ee';

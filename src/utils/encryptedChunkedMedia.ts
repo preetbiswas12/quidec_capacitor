@@ -3,23 +3,24 @@
  * Stores media and messages in chunks with AES-256 encryption and SHA-256 hashing
  * Files are stored as encrypted chunks, decrypted on-demand for display
  *
- * Storage: Cloudinary (temporary relay) → Local SQLite (permanent cache)
- * Sender uploads encrypted chunks to Cloudinary
+ * Storage: Server Socket.IO (temporary relay) → Local SQLite (permanent cache)
+ * Sender uploads encrypted chunks to server via Socket.IO
  * Recipient downloads + decrypts + caches locally
- * After local cache confirmed, chunks deleted from Cloudinary
+ * After local cache confirmed, chunks deleted from server
  */
 
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem'
 import { getConversationKey, getKeyVersion } from './encryption.js'
 import { getSessionKey, ensureKeyPair } from './e2ee'
 import {
-  uploadChunkToCloudinary,
+  uploadChunkToServer,
   uploadChunkMetadata,
-  fetchChunkFromCloudinary,
-  fetchMetadataFromCloudinary,
-  isCloudinaryConfigured,
+  fetchChunkFromServer,
+  fetchMetadataFromServer,
+  isChunkRelayConfigured,
+  deleteChunksFromServer,
   type ChunkRelayInfo,
-} from './cloudinaryRelay'
+} from './socketChunkRelay'
 
 
 export interface ChunkMetadata {
@@ -195,13 +196,13 @@ export async function saveEncryptedMediaChunks(
         `Local FS metadata write chunk ${i}`
       )
 
-      // 2. Upload to Cloudinary (temporary relay — deleted after recipient downloads)
+      // 2. Upload to Server (temporary relay — deleted after recipient downloads)
       //    Fire-and-forget: local FS write already succeeded, sender doesn't need to wait
-      if (isCloudinaryConfigured()) {
-        uploadChunkToCloudinary(encryptedChunkBase64, fileId, i).then((uploadResult) => {
-          console.log(`☁️ Chunk ${i + 1}/${totalChunks} uploaded to Cloudinary: ${uploadResult.publicId}`);
+      if (isChunkRelayConfigured()) {
+        uploadChunkToServer(encryptedChunkBase64, fileId, i).then((uploadResult) => {
+          console.log(`☁️ Chunk ${i + 1}/${totalChunks} uploaded to Server: ${uploadResult.publicId}`);
         }).catch((cloudErr: any) => {
-          console.error(`❌ Cloudinary upload failed for chunk ${i}: ${cloudErr.message || cloudErr}`);
+          console.error(`❌ Server upload failed for chunk ${i}: ${cloudErr.message || cloudErr}`);
         });
       }
 
@@ -212,12 +213,12 @@ export async function saveEncryptedMediaChunks(
       if (onChunkProgress) onChunkProgress(i + 1, totalChunks);
     }
 
-    // 3. Upload metadata to Cloudinary (so receiver can fetch it)
-    if (isCloudinaryConfigured()) {
+    // 3. Upload metadata to Server (so receiver can fetch it)
+    if (isChunkRelayConfigured()) {
       uploadChunkMetadata(chunkMetadataArray, fileId).then((result) => {
-        console.log(`☁️ Metadata uploaded to Cloudinary: ${result.publicId}`);
+        console.log(`☁️ Metadata uploaded to Server: ${result.publicId}`);
       }).catch((err: any) => {
-        console.error(`❌ Cloudinary metadata upload failed for ${fileId}:`, err.message || err);
+        console.error(`❌ Server metadata upload failed for ${fileId}:`, err.message || err);
       });
     }
 
@@ -302,16 +303,16 @@ async function retrieveDecryptedMediaWithKey(
 
     // Get metadata for first chunk to know total chunks
     let firstMetadata: ChunkMetadata
-    let cachedCloudinaryMetadata: ChunkMetadata[] | null = null  // Shared across chunk loop
+    let cachedServerMetadata: ChunkMetadata[] | null = null  // Shared across chunk loop
 
     /**
-     * Helper: fetch full metadata array from Cloudinary.
+     * Helper: fetch full metadata array from Server.
      * Used both for initial fetch and for per-chunk fallback.
      */
     const fetchAllMetadata = async (): Promise<ChunkMetadata[] | null> => {
-      if (isCloudinaryConfigured()) {
+      if (isChunkRelayConfigured()) {
         try {
-          const chunksMeta = await fetchMetadataFromCloudinary(fileId);
+          const chunksMeta = await fetchMetadataFromServer(fileId);
           if (Array.isArray(chunksMeta) && chunksMeta.length > 0) return chunksMeta;
         } catch { /* ignore */ }
       }
@@ -330,24 +331,24 @@ async function retrieveDecryptedMediaWithKey(
         'Read chunk 0 metadata'
       )
       firstMetadata = JSON.parse(metadataFile.data as string)
-      // Local FS succeeded — still need cachedCloudinaryMetadata for chunks
+      // Local FS succeeded — still need cachedServerMetadata for chunks
       // that aren't cached locally yet (e.g. on retry after partial cache)
     } catch {
-      // Local metadata missing — fetch from Cloudinary/Firestore
+      // Local metadata missing — fetch from Server/Firestore
       const allMeta = await fetchAllMetadata();
       if (allMeta) {
         firstMetadata = allMeta[0];
-        cachedCloudinaryMetadata = allMeta;
+        cachedServerMetadata = allMeta;
       } else {
         throw new Error(`Metadata for chunk 0 not found anywhere!`);
       }
     }
 
-    // Ensure cachedCloudinaryMetadata is populated even when local FS had chunk 0.
+    // Ensure cachedServerMetadata is populated even when local FS had chunk 0.
     // On retry, chunk 0 may be cached locally but chunks 1+ may not be yet.
-    if (!cachedCloudinaryMetadata) {
+    if (!cachedServerMetadata) {
       const allMeta = await fetchAllMetadata();
-      if (allMeta) cachedCloudinaryMetadata = allMeta;
+      if (allMeta) cachedServerMetadata = allMeta;
     }
 
     const totalChunks = firstMetadata.totalChunks
@@ -361,7 +362,7 @@ async function retrieveDecryptedMediaWithKey(
       const chunkPath = `${MEDIA_PATHS.CHUNKS}/${fileId}_chunk_${i}`
       const metadataPath = `${MEDIA_PATHS.METADATA}/${fileId}_chunk_${i}.json`
 
-      // 1. Get Metadata (Local or Cloudinary/Firestore)
+      // 1. Get Metadata (Local or Server/Firestore)
       let metadata: ChunkMetadata;
       try {
         const metadataFile = await withTimeout(
@@ -375,17 +376,17 @@ async function retrieveDecryptedMediaWithKey(
         );
         metadata = JSON.parse(metadataFile.data as string);
       } catch (err) {
-        // Metadata missing locally — use cached metadata from Cloudinary,
+        // Metadata missing locally — use cached metadata from Server,
         // or re-fetch the combined metadata array
-        if (cachedCloudinaryMetadata && cachedCloudinaryMetadata[i]) {
-          metadata = cachedCloudinaryMetadata[i];
+        if (cachedServerMetadata && cachedServerMetadata[i]) {
+          metadata = cachedServerMetadata[i];
         } else {
-          if (!cachedCloudinaryMetadata) {
+          if (!cachedServerMetadata) {
             const allMeta = await fetchAllMetadata();
-            if (allMeta) cachedCloudinaryMetadata = allMeta;
+            if (allMeta) cachedServerMetadata = allMeta;
           }
-          if (cachedCloudinaryMetadata && cachedCloudinaryMetadata[i]) {
-            metadata = cachedCloudinaryMetadata[i];
+          if (cachedServerMetadata && cachedServerMetadata[i]) {
+            metadata = cachedServerMetadata[i];
           } else {
             throw new Error(`Metadata for chunk ${i} not found!`);
           }
@@ -406,16 +407,16 @@ async function retrieveDecryptedMediaWithKey(
         );
         chunkData = chunkFile.data as string;
       } catch (err) {
-        // Local file missing — try Cloudinary
-        if (isCloudinaryConfigured()) {
-          console.log(`📡 Chunk ${i} missing locally, fetching from Cloudinary...`);
+        // Local file missing — try Server
+        if (isChunkRelayConfigured()) {
+          console.log(`📡 Chunk ${i} missing locally, fetching from Server...`);
           try {
-            chunkData = await fetchChunkFromCloudinary(fileId, i);
+            chunkData = await fetchChunkFromServer(fileId, i);
           } catch (cloudErr) {
-            throw new Error(`Chunk ${i} not found (Cloudinary fetch failed)!`);
+            throw new Error(`Chunk ${i} not found (Server fetch failed)!`);
           }
         } else {
-          throw new Error(`Chunk ${i} not found locally and Cloudinary not configured!`);
+          throw new Error(`Chunk ${i} not found locally and Server not configured!`);
         }
 
         // Cache it locally for next time (fire-and-forget)
@@ -618,7 +619,7 @@ export async function retrieveDecryptedMessage(
 
 /**
  * Delete all local chunks and metadata for a media file
- * (Cloudinary chunks are cleaned up separately via chunkRelayCleanup)
+ * (Server chunks are cleaned up by the server automatically)
  */
 export async function deleteEncryptedMedia(fileId: string, totalChunks: number): Promise<void> {
   try {

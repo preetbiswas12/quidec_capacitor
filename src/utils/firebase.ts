@@ -3,7 +3,6 @@
  * Initializes Firebase services with all required modules:
  * - Authentication (Email/Password, Google, Apple)
  * - Firestore Database
- * - Realtime Database (for presence/typing)
  * - Cloud Storage
  * - Cloud Messaging (Push notifications)
  */
@@ -11,7 +10,6 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, Auth } from 'firebase/auth';
 import { initializeFirestore, Firestore } from 'firebase/firestore';
-import { getDatabase, Database } from 'firebase/database';
 import { getMessaging, Messaging, onMessage } from 'firebase/messaging';
 import logger from './logger';
 
@@ -22,7 +20,6 @@ const EMBEDDED_FIREBASE_CONFIG = {
   storageBucket: 'octate-wee.firebasestorage.app',
   messagingSenderId: '1016231429284',
   appId: '1:1016231429284:web:4118fbe8207adfc8a9d231',
-  databaseURL: 'https://octate-wee-default-rtdb.europe-west1.firebasedatabase.app',
 };
 
 const firebaseConfig = {
@@ -32,7 +29,6 @@ const firebaseConfig = {
   storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || EMBEDDED_FIREBASE_CONFIG.storageBucket,
   messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || EMBEDDED_FIREBASE_CONFIG.messagingSenderId,
   appId: import.meta.env.VITE_FIREBASE_APP_ID || EMBEDDED_FIREBASE_CONFIG.appId,
-  databaseURL: import.meta.env.VITE_FIREBASE_DATABASE_URL || EMBEDDED_FIREBASE_CONFIG.databaseURL,
 };
 
 export const EMBEDDED_VAPID_KEY =
@@ -41,7 +37,6 @@ export const EMBEDDED_VAPID_KEY =
 let firebaseApp: any = null;
 let authInstance: Auth | null = null;
 let firestoreInstance: Firestore | null = null;
-let realtimeDatabaseInstance: Database | null = null;
 let messagingInstance: Messaging | null = null;
 
 /**
@@ -92,21 +87,9 @@ export function getFirestoreInstance(): Firestore {
   return firestoreInstance;
 }
 
-/**
- * Get Realtime Database instance
- */
-export function getRealtimeDatabaseInstance(): Database {
-  if (!realtimeDatabaseInstance) {
-    initializeFirebase();
-    realtimeDatabaseInstance = getDatabase(firebaseApp);
-  }
-  return realtimeDatabaseInstance;
-}
-
 // Export instances for backward compatibility
 export const auth = getAuthInstance();
 export const db = getFirestoreInstance();
-export const realtimeDb = getRealtimeDatabaseInstance();
 
 
 // ============ CLOUD MESSAGING SERVICES ============
@@ -277,7 +260,6 @@ export default {
   initializeFirebase,
   getAuthInstance,
   getFirestoreInstance,
-  getRealtimeDatabaseInstance,
   getMessagingInstance,
   setupForegroundMessageHandler,
   requestNotificationPermission,

@@ -2675,10 +2675,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const chatMessages = prev[chatId] || [];
       const targetMsg = chatMessages.find(m => m.id === messageId);
 
-      // 2. Cleanup Cloudinary chunks if this is a media message
+      // 2. Cleanup server chunks if this is a media message
       if (targetMsg?.imageUrl && targetMsg.totalChunks && targetMsg.totalChunks > 0) {
-        import('../../utils/chunkRelayCleanup').then(({ cleanupOnMessageDelete }) => {
-          cleanupOnMessageDelete(targetMsg.imageUrl!, targetMsg.totalChunks!).catch(() => {});
+        import('../../utils/socketChunkRelay').then(({ deleteChunksFromServer }) => {
+          deleteChunksFromServer(targetMsg.imageUrl!).catch(() => {});
         }).catch(() => {});
       }
 
@@ -3084,25 +3084,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     if (isGroupChat) {
       console.log(`⌨️ Listening for group typing in ${activeChatId}`);
-      import('firebase/database').then(({ ref, onValue, off }) => {
-        import('../../utils/firebase').then(({ realtimeDb }) => {
-          if (cancelled) return;
-          const typingRef = ref(realtimeDb, `groupTyping/${sanitizePathComponent(activeChatId)}`);
-          unsubGroupTyping = onValue(typingRef, (snapshot: any) => {
-            const data = snapshot.val() || {};
-            const othersTyping = Object.entries(data).filter(([uid]: [string, any]) => uid !== currentUser.userId);
-            const isAnyoneTyping = othersTyping.length > 0;
-            setTypingContacts(prev => ({
-              ...prev,
-              [activeChatId]: isAnyoneTyping,
-            }));
-          });
-        });
-      });
-      return () => {
-        cancelled = true;
-        try { unsubGroupTyping?.(); } catch { /* */ }
-      };
+      const unsubscribeGroupTyping = typingService.listenToGroupTyping(
+        activeChatId,
+        currentUser.userId,
+        (isAnyoneTyping: boolean) => {
+          setTypingContacts(prev => ({
+            ...prev,
+            [activeChatId]: isAnyoneTyping,
+          }));
+        }
+      );
+      return () => unsubscribeGroupTyping();
     }
 
     // ── 1:1 typing ──

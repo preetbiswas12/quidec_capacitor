@@ -27,8 +27,7 @@ import {
   serverTimestamp,
   deleteDoc,
 } from 'firebase/firestore';
-import { ref, set, serverTimestamp as rtdbServerTimestamp, onDisconnect } from 'firebase/database';
-import { db, auth, realtimeDb, getFCMToken } from '../firebase';
+import { db, auth, getFCMToken } from '../firebase';
 import { validateEmail, validatePassword, validateUsername, loginLimiter, registerLimiter } from '../validators';
 import logger from '../logger';
 import { sanitizePathComponent, getCustomUsernameByFirebaseUid, generateUniqueUserId } from './shared';
@@ -105,12 +104,6 @@ export const authService = {
         fcmToken: null,
       });
 
-      await set(ref(realtimeDb, `presence/${sanitizePathComponent(generatedUserId)}`), {
-        online: false,
-        lastSeen: rtdbServerTimestamp(),
-        username: generatedUserId,
-      });
-
       await setDoc(doc(db, 'friendships', generatedUserId), {
         uid: user.uid,
         friends: [],
@@ -170,19 +163,6 @@ export const authService = {
         console.error('❌ Custom username not found for Firebase UID:', user.uid);
         return { success: false, message: 'User profile not found. Please re-register.', user };
       }
-
-      await set(ref(realtimeDb, `presence/${sanitizePathComponent(customUsername)}`), {
-        online: true,
-        lastSeen: rtdbServerTimestamp(),
-        username: customUsername,
-      });
-
-      // Set onDisconnect — automatically marks offline when client disconnects
-      onDisconnect(ref(realtimeDb, `presence/${sanitizePathComponent(customUsername)}`)).set({
-        online: false,
-        lastSeen: rtdbServerTimestamp(),
-        username: customUsername,
-      });
 
       await setDoc(doc(db, 'users', customUsername), {
         isOnline: true,
@@ -273,11 +253,6 @@ export const authService = {
     if (user) {
       try {
         const customUsername = await getCustomUsernameByFirebaseUid(user.uid);
-        await set(ref(realtimeDb, `presence/${sanitizePathComponent(customUsername || user.uid)}`), {
-          online: false,
-          lastSeen: rtdbServerTimestamp(),
-          username: customUsername || user.displayName || user.email,
-        });
         if (customUsername) {
           await setDoc(doc(db, 'users', customUsername), { isOnline: false, lastSeen: serverTimestamp() }, { merge: true });
         }

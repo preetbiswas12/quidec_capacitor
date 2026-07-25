@@ -779,7 +779,7 @@ export const messageService = {
 
   /**
    * Soft-delete a message (tombstone pattern).
-   * Marks the message as deleted locally and notifies the other user via RTDB.
+   * Marks the message as deleted locally and notifies the other user via Socket.IO.
    * The message content is replaced with a tombstone; the document is not removed
    * so both sides can display "[Deleted]" consistently.
    */
@@ -803,14 +803,11 @@ export const messageService = {
         });
       });
 
-      // 2. Notify the other user via RTDB so their client also shows [Deleted]
-      const notifyRef = ref(
-        realtimeDb,
-        `deletions/${sanitizePathComponent(recipientUid)}/${messageId}`
-      );
-      await set(notifyRef, {
+      // 2. Notify the other user via Socket.IO so their client also shows [Deleted]
+      socketService.emit('message-deleted', {
         messageId,
         conversationId,
+        recipientUid,
         deletedAt: Date.now(),
       });
 
@@ -829,55 +826,20 @@ export const messageService = {
     uid: string,
     callback: (payload: { messageId: string; conversationId: string }) => void
   ) {
-    const deletionsRef = ref(realtimeDb, `deletions/${sanitizePathComponent(uid)}`);
-
-    const unsubscribe = onChildAdded(deletionsRef, (snapshot) => {
-      const data = snapshot.val();
-      if (!data) return;
-
-      callback({
-        messageId: snapshot.key!,
-        conversationId: data.conversationId,
-      });
-
-      remove(ref(realtimeDb, `deletions/${sanitizePathComponent(uid)}/${snapshot.key}`)).catch(() => {});
+    const unsubscribe = socketService.on('message-deleted', (data: {
+      messageId: string;
+      conversationId: string;
+      recipientUid?: string;
+    }) => {
+      if (data.recipientUid === uid || !data.recipientUid) {
+        callback({
+          messageId: data.messageId,
+          conversationId: data.conversationId,
+        });
+      }
     });
 
     return unsubscribe;
-  },
-
-  /**
-   * Clean up undelivered messages older than 24 hours from the RTDB delivery pipe.
-   * Prevents stale messages from accumulating when a recipient is offline/uninstalled.
-   * Call this on app startup.
-   */
-  async cleanupDeliveryPipe(uid: string): Promise<void> {
-    try {
-      const deliveryRef = ref(realtimeDb, `delivery/${sanitizePathComponent(uid)}`);
-      const snapshot = await get(deliveryRef);
-      if (!snapshot.exists()) return;
-
-      const now = Date.now();
-      const TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-      const deletes: Promise<void>[] = [];
-
-      snapshot.forEach((child) => {
-        const data = child.val();
-        const createdAt = data?._createdAt;
-        // RTDB server timestamps resolve to millis on client
-        const ts = typeof createdAt === 'number' ? createdAt : 0;
-        if (ts > 0 && now - ts > TTL_MS) {
-          deletes.push(remove(child.ref));
-        }
-      });
-
-      if (deletes.length > 0) {
-        await Promise.all(deletes);
-        logger.info('cleanupDeliveryPipe', `Cleaned up ${deletes.length} stale delivery nodes`);
-      }
-    } catch (err) {
-      logger.warn('cleanupDeliveryPipe', `Cleanup failed: ${err}`);
-    }
   },
 
   /**

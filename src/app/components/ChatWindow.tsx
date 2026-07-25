@@ -2018,14 +2018,14 @@ function LocalMedia({ fileId, mediaType, senderId, contactId, isImageOnly, messa
         const decryptedUrl = await loadMediaWithCache(fileId, mediaType, currentUser.userId, otherParty);
         if (!cancelled) setUrl(decryptedUrl);
 
-        // Trigger Cloudinary cleanup after successful local cache
+        // Trigger server cleanup after successful local cache
         if (message.totalChunks && message.totalChunks > 0) {
-          import('../../utils/chunkRelayCleanup').then(({ confirmAndCleanup }) => {
-            confirmAndCleanup(fileId, message.totalChunks, currentUser.userId).catch(() => {});
+          import('../../utils/socketChunkRelay').then(({ deleteChunksFromServer }) => {
+            deleteChunksFromServer(fileId).catch(() => {});
           }).catch(() => {});
         }
       } catch (err) {
-        // Race condition: sender's Cloudinary upload may not have completed yet.
+        // Race condition: sender's server upload may not have completed yet.
         // Retry after a short delay to wait for upload propagation.
         if (attempt < MAX_RETRIES && !cancelled) {
           console.log(`🔄 Media not available yet (attempt ${attempt + 1}/${MAX_RETRIES}), retrying in ${RETRY_DELAY_MS}ms...`);

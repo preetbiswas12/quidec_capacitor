@@ -22,8 +22,7 @@ import {
   writeBatch,
   onSnapshot,
 } from 'firebase/firestore';
-import { ref, set } from 'firebase/database';
-import { db, realtimeDb } from '../firebase';
+import { db } from '../firebase';
 import { sanitizePathComponent } from './shared';
 import { getGroupKey } from './shared';
 import { encryptMessage, decryptMessage } from '../encryption';
@@ -440,17 +439,9 @@ export const groupService = {
     content: string
   ): Promise<void> {
     try {
-      const notifRef = ref(realtimeDb, `notifications/${sanitizePathComponent(memberId)}/${Date.now()}`);
-      await set(notifRef, {
-        type: 'group_message',
-        groupId,
-        groupName,
-        fromName: senderName,
-        body: `${senderName}: ${content.substring(0, 80)}`,
-        messageType: 'text',
-        timestamp: Date.now(),
-      });
-      console.log(`📬 Group notification queued for ${memberId}`);
+      // RTDB notification removed — server handles push notifications via FCM.
+      // This function is kept as a no-op for backward compatibility.
+      console.log(`📬 Group notification for ${memberId} — handled by server push`);
     } catch (err) {
       console.warn('⚠️ Failed to queue group notification:', err);
     }

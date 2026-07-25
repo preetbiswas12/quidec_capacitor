@@ -14,7 +14,7 @@ import {
 } from 'firebase/firestore';
 import { Capacitor } from '@capacitor/core';
 import { encryptUserData } from '../e2ee';
-import { db, realtimeDb, getFCMToken, EMBEDDED_VAPID_KEY } from '../firebase';
+import { db, getFCMToken, EMBEDDED_VAPID_KEY } from '../firebase';
 
 export const notificationService = {
   async requestFCMPermission(uid: string) {
