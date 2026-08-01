@@ -12,7 +12,7 @@
 import { auth } from '../firebase';
 import logger from '../logger';
 
-const SERVER_URL = import.meta.env.VITE_SERVER_URL || 'http://localhost:3000';
+const SERVER_URL = 'https://veill.qzz.io';
 const TOKEN_KEY = 'authToken';
 
 /**
@@ -107,12 +107,42 @@ async function loginWithServer(idToken: string): Promise<string | null> {
   }
 }
 
+// ─── Singleton guard: prevent concurrent/repeated calls ──────────────────────
+let inflightPromise: Promise<string | null> | null = null;
+let lastFailureAt = 0;
+const FAILURE_COOLDOWN_MS = 30_000; // don't retry for 30 s after failure
+
 /**
  * Ensure we have a valid server JWT.
  * Tries stored token first, then registers/logs in with server.
  * Called once after Firebase auth state resolves.
+ *
+ * Deduplication: if a call is already in-flight, returns the same promise.
+ * After failure, enforces a 30-second cooldown to avoid hammering the server.
  */
 export async function ensureServerAuth(): Promise<string | null> {
+  // Cooldown: don't retry too quickly after a failure
+  if (Date.now() - lastFailureAt < FAILURE_COOLDOWN_MS) {
+    const existing = getServerToken();
+    return existing; // return whatever we have (may be null)
+  }
+
+  // Dedup: if already in-flight, return the existing promise
+  if (inflightPromise) {
+    return inflightPromise;
+  }
+
+  inflightPromise = _doServerAuth();
+  try {
+    const result = await inflightPromise;
+    if (!result) lastFailureAt = Date.now();
+    return result;
+  } finally {
+    inflightPromise = null;
+  }
+}
+
+async function _doServerAuth(): Promise<string | null> {
   // 1. Check if we already have a valid token
   const existing = getServerToken();
   if (existing) {

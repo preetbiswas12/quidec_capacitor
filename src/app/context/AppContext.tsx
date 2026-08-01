@@ -2254,7 +2254,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       socketMessageService.destroy();
       clearServerToken();
     };
-  }, [currentUser, isOnboarded, navigate, chatsLoaded, contacts, ensureChatListener, normalizeContact, settings.notifications, sortChatsByTime]);
+  // NOTE: `contacts` removed from deps — the friends listener INSIDE this effect
+  // writes contacts, so including it caused an infinite re-init loop.
+  }, [currentUser, isOnboarded, navigate, chatsLoaded, ensureChatListener, normalizeContact, settings.notifications, sortChatsByTime]);
 
   // ─── Android Back Button Handler ──────────────────────────────────────────
   // Register ONCE on mount — uses refs to read current state without re-registering.
