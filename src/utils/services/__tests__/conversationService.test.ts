@@ -185,7 +185,7 @@ describe('deleteConversation', () => {
     mockWriteBatch.mockReturnValue(mockBatch);
 
     mockGetDocs.mockResolvedValue({
-      forEach: (cb: (doc: any) => void) => {},
+      forEach: (_cb: (doc: any) => void) => {},
     });
 
     await conversationService.deleteConversation('conv_456');

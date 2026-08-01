@@ -56,7 +56,7 @@ class MediaChunkService {
 
   private incomingHandlers: Set<(media: IncomingMedia) => void> = new Set();
   private progressHandlers: Set<(fileId: string, progress: number) => void> = new Set();
-  private completeHandlers: Set<(fileId: string, data: any) => void> = new Set();
+  private completeHandlers: Set<(fileId: string, data: Record<string, unknown>) => void> = new Set();
 
   constructor() {
     this.setupListeners();
@@ -64,7 +64,7 @@ class MediaChunkService {
 
   private setupListeners() {
     // ─── Incoming media announcement ────────────────────────────────────────
-    socketService.on('media-incoming', (data: IncomingMedia) => {
+    socketService.onEvent<IncomingMedia>('media-incoming', (data) => {
       logger.info('MediaChunkService', `Incoming: ${data.fileName} from ${data.senderUsername}`);
 
       this.incomingBuffers.set(data.fileId, {
@@ -81,7 +81,7 @@ class MediaChunkService {
     });
 
     // ─── Chunk received from server relay ───────────────────────────────────
-    socketService.onBinary('media-chunk-received', (data: { fileId: string; index: number; total: number; received: number }) => {
+    socketService.onEvent<{ fileId: string; index: number; total: number; received: number }>('media-chunk-received', (data) => {
       const buffer = this.incomingBuffers.get(data.fileId);
       if (!buffer) return;
 
@@ -92,7 +92,7 @@ class MediaChunkService {
     });
 
     // ─── File fully assembled on server ─────────────────────────────────────
-    socketService.on('media-ready', (data: { fileId: string; fileName: string; mimeType: string; fileSize: number; senderId: string; storagePath: string }) => {
+    socketService.onEvent<{ fileId: string; fileName: string; mimeType: string; fileSize: number; senderId: string; storagePath: string }>('media-ready', (data) => {
       logger.info('MediaChunkService', `Ready: ${data.fileName}`);
 
       const buffer = this.incomingBuffers.get(data.fileId);
@@ -106,7 +106,7 @@ class MediaChunkService {
     });
 
     // ─── Server requesting a missing chunk (re-send) ───────────────────────
-    socketService.on('media-chunk-request', (data: { fileId: string; index: number }) => {
+    socketService.onEvent<{ fileId: string; index: number }>('media-chunk-request', (data) => {
       // If we have the original file data cached, re-send the chunk
       // Otherwise, the upload is already completed and this shouldn't happen
       logger.warn('MediaChunkService', `Chunk re-request for ${data.fileId} index ${data.index}`);
@@ -132,7 +132,7 @@ class MediaChunkService {
   /**
    * Register handler for completed media.
    */
-  onComplete(handler: (fileId: string, data: any) => void): () => void {
+  onComplete(handler: (fileId: string, data: Record<string, unknown>) => void): () => void {
     this.completeHandlers.add(handler);
     return () => this.completeHandlers.delete(handler);
   }
@@ -146,7 +146,7 @@ class MediaChunkService {
     const file = options.file;
     const chunkCount = Math.ceil(file.size / CHUNK_SIZE);
 
-    logger.info('MediaChunkService', `Uploading ${file.name} (${file.size} bytes, ${chunkCount} chunks)`);
+    logger.info('MediaChunkService', `Uploading ${(file as File).name || 'unknown'} (${file.size} bytes, ${chunkCount} chunks)`);
 
     // Generate thumbnail for images/videos
     let thumbnail: string | undefined;
@@ -165,15 +165,15 @@ class MediaChunkService {
     let height: number | undefined;
     if (file.type.startsWith('image/') || file.type.startsWith('video/')) {
       const dims = await this.getMediaDimensions(file as File);
-      width = dims.width;
-      height = dims.height;
+      width = dims?.width;
+      height = dims?.height;
     }
 
     return new Promise<string>((resolve, reject) => {
-      let aborted = false;
+      let _aborted = false;
 
       const abort = () => {
-        aborted = true;
+        _aborted = true;
         this.uploadQueue.delete(clientFileId);
         socketService.emit('media-cancel', { fileId: clientFileId });
       };
@@ -181,7 +181,7 @@ class MediaChunkService {
       this.uploadQueue.set(clientFileId, { abort, progress: 0 });
 
       // Wait for server acknowledgment
-      const unsubStarted = socketService.on('media-started', (data: { clientFileId: string; serverFileId: string; messageId: string }) => {
+      const unsubStarted = socketService.onEvent<{ clientFileId: string; serverFileId: string; messageId: string }>('media-started', (data) => {
         if (data.clientFileId !== clientFileId) return;
         unsubStarted();
         unsubError();
@@ -190,18 +190,18 @@ class MediaChunkService {
         this.sendChunks(clientFileId, file, chunkCount, abort, options, resolve, reject);
       });
 
-      const unsubError = socketService.on('error', (err: any) => {
+      const unsubError = socketService.onEvent<{ fileId: string; error: string }>('media-error', (err) => {
         if (err.fileId !== clientFileId) return;
         unsubStarted();
         unsubError();
-        options.onError?.(err.message || 'Upload failed');
-        reject(new Error(err.message));
+        options.onError?.(err.error || 'Upload failed');
+        reject(new Error(err.error || 'Upload failed'));
       });
 
       // Start the upload
       socketService.emit('media-start', {
         fileId: clientFileId,
-        fileName: file.name,
+        fileName: (file as File).name || 'unknown',
         mimeType: file.type,
         fileSize: file.size,
         chunkCount,
@@ -226,7 +226,7 @@ class MediaChunkService {
   ) {
     try {
       for (let i = 0; i < chunkCount; i++) {
-        if (abort()) return;
+        if (!this.uploadQueue.has(clientFileId)) return;
 
         const start = i * CHUNK_SIZE;
         const end = Math.min(start + CHUNK_SIZE, file.size);
@@ -254,9 +254,9 @@ class MediaChunkService {
 
       options.onComplete?.(clientFileId);
       resolve(clientFileId);
-    } catch (err: any) {
-      options.onError?.(err.message);
-      reject(err);
+    } catch (err: unknown) {
+      options.onError?.(err instanceof Error ? err.message : 'Unknown error');
+      reject(err instanceof Error ? err : new Error(String(err)));
     } finally {
       this.uploadQueue.delete(clientFileId);
     }

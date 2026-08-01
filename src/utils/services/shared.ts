@@ -4,7 +4,7 @@
 
 import { collection, query, where, getDocs, serverTimestamp, doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
-import { getConversationKey } from '../encryption';
+import logger from '../logger';
 
 export { serverTimestamp, doc, getDoc };
 
@@ -28,19 +28,19 @@ export const MESSAGE_STATUS = {
  */
 export function sanitizePathComponent(component: string): string {
   if (!component) return 'unknown';
-  return component.replace(/[.#$\[\]@]/g, '_');
+  return component.replace(/[.#$[\]@]/g, '_');
 }
 
 /**
  * Normalize Firestore timestamps to ISO strings
  */
-export function normalizeFirestoreTimestamp(value: any): string {
+export function normalizeFirestoreTimestamp(value: unknown): string {
   if (!value) return new Date().toISOString();
   if (typeof value === 'string') return value;
-  if (typeof value.toDate === 'function') return value.toDate().toISOString();
-  if (typeof value.seconds === 'number') return new Date(value.seconds * 1000).toISOString();
+  if (typeof value === 'object' && value !== null && typeof (value as Record<string, unknown>).toDate === 'function') return (value as { toDate: () => Date }).toDate().toISOString();
+  if (typeof value === 'object' && value !== null && typeof (value as Record<string, unknown>).seconds === 'number') return new Date((value as { seconds: number }).seconds * 1000).toISOString();
   if (value instanceof Date) return value.toISOString();
-  return new Date(value).toISOString();
+  return new Date(String(value)).toISOString();
 }
 
 /**
@@ -57,7 +57,7 @@ export async function getCustomUsernameByFirebaseUid(firebaseUid: string): Promi
     }
     return null;
   } catch (err) {
-    console.warn('⚠️ Failed to fetch custom username:', err);
+    logger.warn('shared', `Failed to fetch custom username: ${err}`);
     return null;
   }
 }
@@ -84,7 +84,7 @@ export async function generateUniqueUserId(name: string): Promise<string> {
         isUnique = true;
       }
     } catch (err) {
-      console.warn('⚠️ Uniqueness check failed, retrying...', err);
+      logger.warn('shared', `Uniqueness check failed, retrying... ${err}`);
     }
     attempts++;
   }
@@ -110,7 +110,7 @@ export function getConversationId(uid1: string, uid2: string): string {
  * Derive a per-group E2E encryption key.
  * Same key for all members so anyone in the group can encrypt/decrypt.
  */
-let groupKeyCache = new Map<string, CryptoKey>();
+const groupKeyCache = new Map<string, CryptoKey>();
 
 export async function getGroupKey(groupId: string): Promise<CryptoKey> {
   if (groupKeyCache.has(groupId)) return groupKeyCache.get(groupId)!;

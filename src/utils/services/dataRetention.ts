@@ -13,8 +13,11 @@ import {
   limit,
   startAfter,
   Timestamp,
+  type QueryDocumentSnapshot,
+  type DocumentData,
 } from 'firebase/firestore';
 import { db } from '../firebase';
+import logger from '../logger';
 
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
@@ -24,8 +27,7 @@ async function paginatedDelete(
   baseQuery: ReturnType<typeof query>,
 ): Promise<number> {
   let totalDeleted = 0;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let lastDoc: any;
+  let lastDoc: QueryDocumentSnapshot | undefined;
 
   let hasMore = true;
   while (hasMore) {
@@ -44,7 +46,7 @@ async function paginatedDelete(
     await batch.commit();
 
     totalDeleted += snapshot.size;
-    lastDoc = snapshot.docs[snapshot.docs.length - 1];
+    lastDoc = snapshot.docs[snapshot.docs.length - 1] as QueryDocumentSnapshot<DocumentData>;
     if (snapshot.docs.length < BATCH_SIZE) hasMore = false;
   }
 
@@ -64,8 +66,9 @@ export const dataRetention = {
       );
       const deleted = await paginatedDelete(q);
       return deleted;
-    } catch (error: any) {
-      console.error('❌ Error cleaning up call history:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('dataRetention', `Error cleaning up call history: ${message}`);
       return 0;
     }
   },
@@ -82,8 +85,9 @@ export const dataRetention = {
       );
       const deleted = await paginatedDelete(q);
       return deleted;
-    } catch (error: any) {
-      console.error('❌ Error cleaning up notifications:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('dataRetention', `Error cleaning up notifications: ${message}`);
       return 0;
     }
   },
@@ -111,8 +115,9 @@ export const dataRetention = {
       deleted += await paginatedDelete(staleQuery);
 
       return deleted;
-    } catch (error: any) {
-      console.error('❌ Error cleaning up device sessions:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('dataRetention', `Error cleaning up device sessions: ${message}`);
       return 0;
     }
   },
@@ -150,8 +155,9 @@ export const dataRetention = {
       deleted += await paginatedDelete(receivedQuery);
 
       return deleted;
-    } catch (error: any) {
-      console.error('❌ Error cleaning up friend requests:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('dataRetention', `Error cleaning up friend requests: ${message}`);
       return 0;
     }
   },
@@ -170,7 +176,7 @@ export const dataRetention = {
 
     results.forEach((r) => {
       if (r.status === 'rejected') {
-        console.error('❌ Data retention task failed:', r.reason);
+        logger.error('dataRetention', `Data retention task failed: ${r.reason}`);
       }
     });
   },

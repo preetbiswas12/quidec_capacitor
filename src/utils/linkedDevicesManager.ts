@@ -6,6 +6,7 @@
 import { db } from './firebase';
 import { collection, query, where, getDocs, doc, setDoc, deleteDoc, updateDoc, serverTimestamp, Timestamp, onSnapshot } from 'firebase/firestore';
 import { Preferences } from '@capacitor/preferences';
+import logger from './logger';
 
 export interface DeviceSession {
   id: string;
@@ -28,7 +29,7 @@ export interface DeviceSyncRequest {
   fromDeviceId: string;
   toDeviceId: string;
   type: 'chat-sync' | 'settings-sync' | 'call-log-sync' | 'media-sync';
-  payload?: any;
+  payload?: Record<string, unknown>;
   status: 'pending' | 'completed' | 'failed';
   timestamp: Timestamp;
 }
@@ -56,7 +57,7 @@ export async function getCurrentDevice(): Promise<{ id: string; name: string }> 
 
     return { id: deviceId, name: deviceName };
   } catch (error) {
-    console.error('❌ Failed to get current device:', error);
+    logger.error('linked-devices', '❌ Failed to get current device:', error);
     return {
       id: `device_${Date.now()}`,
       name: 'Unknown Device',
@@ -78,7 +79,7 @@ async function generateDeviceName(): Promise<string> {
     }
 
     return `${info.model} (${info.osVersion})`;
-  } catch (error) {
+  } catch {
     return `Device ${Date.now()}`;
   }
 }
@@ -115,8 +116,8 @@ export async function createDeviceSession(
       deviceId,
       deviceName,
       deviceType,
-      lastActivity: serverTimestamp() as any,
-      createdAt: serverTimestamp() as any,
+      lastActivity: serverTimestamp() as unknown as Timestamp,
+      createdAt: serverTimestamp() as unknown as Timestamp,
       isActive: true,
       isTrusted: false,
     };
@@ -128,10 +129,10 @@ export async function createDeviceSession(
     const sessionRef = doc(db, 'users', uid, 'deviceSessions', deviceId);
     await setDoc(sessionRef, session);
 
-    console.log(`✅ Device session created: ${deviceName}`);
+    logger.info('linked-devices', `✅ Device session created: ${deviceName}`);
     return session;
   } catch (error) {
-    console.error('❌ Failed to create device session:', error);
+    logger.error('linked-devices', '❌ Failed to create device session:', error);
     throw error;
   }
 }
@@ -146,7 +147,7 @@ export async function updateDeviceActivity(uid: string, deviceId: string): Promi
       lastActivity: serverTimestamp(),
     });
   } catch (error) {
-    console.warn('⚠️ Failed to update device activity:', error);
+    logger.warn('linked-devices', '⚠️ Failed to update device activity:', error);
   }
 }
 
@@ -161,7 +162,7 @@ export async function getDeviceSessions(uid: string): Promise<DeviceSession[]> {
 
     return snapshot.docs.map(doc => doc.data() as DeviceSession);
   } catch (error) {
-    console.error('❌ Failed to get device sessions:', error);
+    logger.error('linked-devices', '❌ Failed to get device sessions:', error);
     return [];
   }
 }
@@ -177,9 +178,9 @@ export async function trustDevice(uid: string, deviceId: string): Promise<void> 
       lastActivity: serverTimestamp(),
     });
 
-    console.log(`✅ Device marked as trusted: ${deviceId}`);
+    logger.info('linked-devices', `✅ Device marked as trusted: ${deviceId}`);
   } catch (error) {
-    console.error('❌ Failed to trust device:', error);
+    logger.error('linked-devices', '❌ Failed to trust device:', error);
   }
 }
 
@@ -194,9 +195,9 @@ export async function logoutDevice(uid: string, deviceId: string): Promise<void>
       lastActivity: serverTimestamp(),
     });
 
-    console.log(`✅ Device logged out: ${deviceId}`);
+    logger.info('linked-devices', `✅ Device logged out: ${deviceId}`);
   } catch (error) {
-    console.error('❌ Failed to logout device:', error);
+    logger.error('linked-devices', '❌ Failed to logout device:', error);
   }
 }
 
@@ -208,9 +209,9 @@ export async function deleteDeviceSession(uid: string, deviceId: string): Promis
     const sessionRef = doc(db, 'users', uid, 'deviceSessions', deviceId);
     await deleteDoc(sessionRef);
 
-    console.log(`✅ Device session deleted: ${deviceId}`);
+    logger.info('linked-devices', `✅ Device session deleted: ${deviceId}`);
   } catch (error) {
-    console.error('❌ Failed to delete device session:', error);
+    logger.error('linked-devices', '❌ Failed to delete device session:', error);
   }
 }
 
@@ -226,9 +227,9 @@ export async function logoutAllOtherDevices(uid: string, currentDeviceId: string
       .map(session => logoutDevice(uid, session.deviceId));
 
     await Promise.all(promises);
-    console.log(`✅ Logged out all other devices`);
+    logger.info('linked-devices', `✅ Logged out all other devices`);
   } catch (error) {
-    console.error('❌ Failed to logout all other devices:', error);
+    logger.error('linked-devices', '❌ Failed to logout all other devices:', error);
   }
 }
 
@@ -250,7 +251,7 @@ export function listenToDeviceSessions(
 
     return unsubscribe;
   } catch (error) {
-    console.error('❌ Failed to listen to device sessions:', error);
+    logger.error('linked-devices', '❌ Failed to listen to device sessions:', error);
     return () => {};
   }
 }
@@ -262,7 +263,7 @@ export async function sendDeviceSyncRequest(
   uid: string,
   toDeviceId: string,
   syncType: DeviceSyncRequest['type'],
-  payload?: any
+  payload?: Record<string, unknown>
 ): Promise<void> {
   try {
     const { id: fromDeviceId } = await getCurrentDevice();
@@ -273,7 +274,7 @@ export async function sendDeviceSyncRequest(
       type: syncType,
       payload,
       status: 'pending',
-      timestamp: serverTimestamp() as any,
+      timestamp: serverTimestamp() as unknown as Timestamp,
     };
 
     const requestRef = doc(
@@ -285,9 +286,9 @@ export async function sendDeviceSyncRequest(
     );
 
     await setDoc(requestRef, syncRequest);
-    console.log(`✅ Sync request sent to device: ${toDeviceId}`);
+    logger.info('linked-devices', `✅ Sync request sent to device: ${toDeviceId}`);
   } catch (error) {
-    console.error('❌ Failed to send sync request:', error);
+    logger.error('linked-devices', '❌ Failed to send sync request:', error);
   }
 }
 
@@ -317,11 +318,11 @@ export function listenToSyncRequests(
       });
     }).catch(err => {
       if (!cancelled) {
-        console.error('❌ Failed to setup sync request listener:', err);
+        logger.error('linked-devices', '❌ Failed to setup sync request listener:', err);
       }
     });
   } catch (error) {
-    console.error('❌ Failed to listen to sync requests:', error);
+    logger.error('linked-devices', '❌ Failed to listen to sync requests:', error);
   }
 
   return () => {
@@ -338,7 +339,7 @@ export function listenToSyncRequests(
 export async function completeSyncRequest(
   uid: string,
   requestId: string,
-  payload?: any
+  payload?: Record<string, unknown>
 ): Promise<void> {
   try {
     const requestRef = doc(db, 'users', uid, 'syncRequests', requestId);
@@ -348,9 +349,9 @@ export async function completeSyncRequest(
       timestamp: serverTimestamp(),
     });
 
-    console.log(`✅ Sync request completed: ${requestId}`);
+    logger.info('linked-devices', `✅ Sync request completed: ${requestId}`);
   } catch (error) {
-    console.error('❌ Failed to complete sync request:', error);
+    logger.error('linked-devices', '❌ Failed to complete sync request:', error);
   }
 }
 
@@ -359,13 +360,13 @@ export async function completeSyncRequest(
  */
 export async function getDevice(uid: string, deviceId: string): Promise<DeviceSession | null> {
   try {
-    const sessionRef = doc(db, 'users', uid, 'deviceSessions', deviceId);
+    const _sessionRef = doc(db, 'users', uid, 'deviceSessions', deviceId);
     const snapshot = await getDocs(query(collection(db, 'users', uid, 'deviceSessions')));
 
     const session = snapshot.docs.find(doc => doc.id === deviceId)?.data();
     return session ? (session as DeviceSession) : null;
   } catch (error) {
-    console.error('❌ Failed to get device:', error);
+    logger.error('linked-devices', '❌ Failed to get device:', error);
     return null;
   }
 }
@@ -380,7 +381,7 @@ export async function isCurrentDeviceTrusted(uid: string): Promise<boolean> {
 
     return device?.isTrusted ?? false;
   } catch (error) {
-    console.error('❌ Failed to check device trust status:', error);
+    logger.error('linked-devices', '❌ Failed to check device trust status:', error);
     return false;
   }
 }
@@ -399,8 +400,8 @@ export async function requestRemoteLogout(
       reason,
     });
 
-    console.log(`✅ Remote logout request sent to device: ${targetDeviceId}`);
+    logger.info('linked-devices', `✅ Remote logout request sent to device: ${targetDeviceId}`);
   } catch (error) {
-    console.error('❌ Failed to request remote logout:', error);
+    logger.error('linked-devices', '❌ Failed to request remote logout:', error);
   }
 }

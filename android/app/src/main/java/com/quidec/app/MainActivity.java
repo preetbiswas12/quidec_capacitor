@@ -15,6 +15,9 @@ public class MainActivity extends BridgeActivity {
         // Initialize Firebase before any plugin tries to use it
         FirebaseApp.initializeApp(this);
 
+        // Register custom plugins
+        registerPlugin(ExternalStoragePlugin.class);
+
         // Enable edge-to-edge: draw behind status bar, navigation bar, and notch
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             // Android 11+ (API 30+)

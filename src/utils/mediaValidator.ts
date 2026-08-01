@@ -116,7 +116,7 @@ class MediaValidator {
     // Additional validation for images
     let dimensionCheck: ValidationResult | undefined;
     if (type === 'image') {
-      const imageConstraints = constraints as any; // Cast to access image-specific properties
+      const imageConstraints = constraints as { maxDimensions?: { width: number; height: number } };
       dimensionCheck = await this.validateImageDimensions(
         file,
         imageConstraints.maxDimensions || { width: 8000, height: 8000 }

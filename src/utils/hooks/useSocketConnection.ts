@@ -5,7 +5,7 @@
  * Connects on login, disconnects on logout, handles reconnection.
  */
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { socketService } from '../socketService';
 import logger from '../logger';
 
@@ -102,9 +102,9 @@ export function useSocketConnection(jwtToken: string | null) {
           });
           logger.info('useSocketConnection', 'FCM token registered');
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         // FCM registration is optional — don't block connection
-        logger.debug('useSocketConnection', `FCM registration skipped: ${err.message}`);
+        logger.debug('useSocketConnection', `FCM registration skipped: ${err instanceof Error ? err.message : String(err)}`);
       }
     };
 

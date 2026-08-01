@@ -56,26 +56,26 @@
 }
 
 .dark {
-  /* WhatsApp Dark Theme */
-  --wa-bg-main: #000000;
-  --wa-bg-secondary: #0A0A0A;
-  --wa-bg-header: #000000;
-  --wa-bg-chat: #000000;
+  /* WhatsApp Dark Theme — Refined */
+  --wa-bg-main: #0A0A0A;
+  --wa-bg-secondary: #111318;
+  --wa-bg-header: #0F1114;
+  --wa-bg-chat: #0A0A0A;
   --wa-bg-bubble-self: #005C8B;
-  --wa-bg-bubble-other: #1F2C34;
+  --wa-bg-bubble-other: #1C2A33;
   --wa-text-primary: #E9EDEF;
-  --wa-text-secondary: #D1D7DB;
-  --wa-text-muted: #8696A0;
-  --wa-border: #222D34;
-  --wa-accent: #4d91fb;
-  --wa-header-icon: #AEBAC1;
-  --wa-input-bg: #1F2C34;
-  --wa-online-green: #4d91fb;
+  --wa-text-secondary: #C5CCD1;
+  --wa-text-muted: #7B8B94;
+  --wa-border: #1E2930;
+  --wa-accent: #53A0F5;
+  --wa-header-icon: #A0ACB4;
+  --wa-input-bg: #1C2A33;
+  --wa-online-green: #4CAF84;
   --wa-read-blue: #53bdeb;
-  --wa-star-yellow: #f9a825;
-  --wa-menu-bg: #111111;
-  --wa-menu-hover: #1A1A1A;
-  --wa-date-bg: #111111;
+  --wa-star-yellow: #F5B731;
+  --wa-menu-bg: #161920;
+  --wa-menu-hover: #1E2530;
+  --wa-date-bg: #161920;
 
   --background: oklch(0.145 0 0);
   --foreground: oklch(0.985 0 0);

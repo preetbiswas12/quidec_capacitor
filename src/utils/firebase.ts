@@ -7,34 +7,24 @@
  * - Cloud Messaging (Push notifications)
  */
 
-import { initializeApp } from 'firebase/app';
+import { initializeApp, type FirebaseApp } from 'firebase/app';
 import { getAuth, Auth } from 'firebase/auth';
 import { initializeFirestore, Firestore } from 'firebase/firestore';
 import { getMessaging, Messaging, onMessage } from 'firebase/messaging';
 import logger from './logger';
 
-const EMBEDDED_FIREBASE_CONFIG = {
-  apiKey: 'AIzaSyDRjYVeogF29znhNtSVNm9OvELFalusumc',
-  authDomain: 'octate-wee.firebaseapp.com',
-  projectId: 'octate-wee',
-  storageBucket: 'octate-wee.firebasestorage.app',
-  messagingSenderId: '1016231429284',
-  appId: '1:1016231429284:web:4118fbe8207adfc8a9d231',
-};
-
 const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || EMBEDDED_FIREBASE_CONFIG.apiKey,
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || EMBEDDED_FIREBASE_CONFIG.authDomain,
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || EMBEDDED_FIREBASE_CONFIG.projectId,
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || EMBEDDED_FIREBASE_CONFIG.storageBucket,
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || EMBEDDED_FIREBASE_CONFIG.messagingSenderId,
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || EMBEDDED_FIREBASE_CONFIG.appId,
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
 };
 
-export const EMBEDDED_VAPID_KEY =
-  import.meta.env.VITE_VAPID_KEY || 'BFZ6KQgsors1kgcaywsjQeeDrq_OD4PHwnRbmk0VjYV_yTlVBnwKfk7fm0prh-9vaRNyiKqEZOh5O_5Yp7DH9bs';
+export const EMBEDDED_VAPID_KEY = import.meta.env.VITE_VAPID_KEY || '';
 
-let firebaseApp: any = null;
+let firebaseApp: FirebaseApp | null = null;
 let authInstance: Auth | null = null;
 let firestoreInstance: Firestore | null = null;
 let messagingInstance: Messaging | null = null;
@@ -44,8 +34,8 @@ let messagingInstance: Messaging | null = null;
  */
 export function initializeFirebase() {
   try {
-    if (!firebaseConfig.apiKey || firebaseConfig.apiKey === 'YOUR_API_KEY') {
-      logger.warn('Firebase', 'Firebase credentials not configured correctly. Please check your .env file.');
+    if (!firebaseConfig.apiKey) {
+      logger.error('Firebase', 'Firebase credentials not configured. Set VITE_FIREBASE_API_KEY and other VITE_FIREBASE_* env vars in your .env file.');
       return null;
     }
 
@@ -67,7 +57,7 @@ export function initializeFirebase() {
 export function getAuthInstance(): Auth {
   if (!authInstance) {
     initializeFirebase();
-    authInstance = getAuth(firebaseApp);
+    authInstance = getAuth(firebaseApp!);
   }
   return authInstance;
 }
@@ -80,7 +70,7 @@ export function getFirestoreInstance(): Firestore {
     initializeFirebase();
     // Using initializeFirestore with experimentalForceLongPolling to resolve QUIC protocol errors 
     // and connection closed issues frequently seen in browser/web environments.
-    firestoreInstance = initializeFirestore(firebaseApp, {
+    firestoreInstance = initializeFirestore(firebaseApp!, {
       experimentalForceLongPolling: true,
     }, 'quidec');
   }
@@ -101,7 +91,7 @@ export function getMessagingInstance(): Messaging | null {
   if (!messagingInstance) {
     try {
       initializeFirebase();
-      messagingInstance = getMessaging(firebaseApp);
+      messagingInstance = getMessaging(firebaseApp!);
     } catch (err) {
       logger.error('Firebase', 'Failed to get messaging instance', err);
       return null;
@@ -111,9 +101,13 @@ export function getMessagingInstance(): Messaging | null {
 }
 
 /**
- * Handle foreground messages
+ * Handle foreground messages (Silent Push — data-only)
+ *
+ * SECURITY: The server sends data-only FCM messages (no notification payload).
+ * The client decrypts locally and shows its own notification.
+ * This means plaintext never touches FCM servers.
  */
-export function setupForegroundMessageHandler(callback: (payload: any) => void) {
+export function setupForegroundMessageHandler(callback: (payload: Record<string, unknown>) => void) {
   const msg = getMessagingInstance();
 
   if (!msg) {
@@ -122,24 +116,41 @@ export function setupForegroundMessageHandler(callback: (payload: any) => void) 
   }
 
   onMessage(msg, (payload) => {
-    logger.info('Firebase', 'Foreground message received', payload);
-    
-    const notification = payload.notification || {};
+    logger.info('Firebase', 'Foreground data message received', payload);
+
     const data = payload.data || {};
+    const type = data.type; // 'new-message' | 'call' | 'receipt'
 
-    // Show notification in foreground
-    if ('Notification' in window && Notification.permission === 'granted') {
-      new Notification(notification.title || 'New Message', {
-        body: notification.body,
-        icon: '/manifest.json',
-        data,
-      });
+    if (type === 'new-message') {
+      // Forward to main app — it will fetch pending, decrypt, and show notification
+      callback({ ...payload, _silentPush: true });
+    } else if (type === 'call') {
+      // Forward call event to main app — it will show call UI
+      callback({ ...payload, _silentPush: true });
+    } else if (type === 'receipt') {
+      // Forward receipt to main app — it will update message status
+      callback({ ...payload, _silentPush: true });
+    } else {
+      // Unknown type — just forward
+      callback(payload as unknown as Record<string, unknown>);
     }
-
-    callback(payload);
   });
 
-  logger.info('Firebase', 'Foreground message handler set up');
+  // Listen for messages from service worker (notification clicks)
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event.data?.type === 'NOTIFICATION_CLICKED') {
+        logger.info('Firebase', 'Notification clicked via SW:', event.data);
+        callback({
+          _notificationClick: true,
+          action: event.data.action,
+          data: event.data.data,
+        });
+      }
+    });
+  }
+
+  logger.info('Firebase', 'Foreground silent push handler set up');
 }
 
 /**
@@ -232,7 +243,7 @@ export async function getFCMToken(): Promise<string | null> {
 /**
  * Initialize complete push notification system
  */
-export async function initializePushNotifications(onMessageCallback: (payload: any) => void) {
+export async function initializePushNotifications(onMessageCallback: (payload: Record<string, unknown>) => void) {
   try {
     logger.info('Firebase', 'Initializing push notifications...');
 

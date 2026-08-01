@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { ArrowLeft, Check, X, MessageSquare, ShieldAlert, Send, Inbox } from 'lucide-react';
+import { ArrowLeft, ShieldAlert, Send, Inbox } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import type { Contact } from '../context/AppContext';
 import { useNavigate } from 'react-router';
+import { toast } from 'sonner';
 import Avatar from './Avatar';
 
 function formatReqTime(ts: string): string {
@@ -36,19 +38,31 @@ export default function MessageRequests() {
   const outgoingHandled = chatRequests.filter(r => r.direction === 'outgoing' && r.status !== 'pending');
 
   const handleAccept = async (requestId: string, contactId: string) => {
-    const newChatId = await acceptRequest(requestId);
-    setShowRequests(false);
-    if (newChatId) {
-      setTimeout(() => {
-        setActiveChatId(newChatId);
-        navigate(`/app/chat/${newChatId}`);
-      }, 80);
-    } else {
-      const existingChat = chats.find(c => c.contactId === contactId);
-      if (existingChat) {
-        setActiveChatId(existingChat.id);
-        navigate(`/app/chat/${existingChat.id}`);
+    try {
+      const newChatId = await acceptRequest(requestId);
+      setShowRequests(false);
+      if (newChatId) {
+        setTimeout(() => {
+          setActiveChatId(newChatId);
+          navigate(`/app/chat/${newChatId}`);
+        }, 80);
+      } else {
+        const existingChat = chats.find(c => c.contactId === contactId);
+        if (existingChat) {
+          setActiveChatId(existingChat.id);
+          navigate(`/app/chat/${existingChat.id}`);
+        }
       }
+    } catch {
+      toast.error('Failed to accept request. Please try again.');
+    }
+  };
+
+  const handleDecline = async (requestId: string) => {
+    try {
+      await declineRequest(requestId);
+    } catch {
+      toast.error('Failed to decline request. Please try again.');
     }
   };
 
@@ -134,7 +148,7 @@ export default function MessageRequests() {
                           previewMessage={req.previewMessage}
                           timestamp={req.timestamp}
                           onAccept={() => handleAccept(req.id, req.contactId)}
-                          onDecline={() => declineRequest(req.id)}
+                          onDecline={() => handleDecline(req.id)}
                           showActions
                         />
                       </motion.div>
@@ -203,7 +217,7 @@ export default function MessageRequests() {
                         transition={{ duration: 0.25 }}
                       >
                         <RequestCard
-                          contact={contact || { name: req.contactId, userId: req.contactId, avatar: null, avatarColor: '', initials: '?' }}
+                          contact={contact || { id: req.contactId, name: req.contactId, userId: req.contactId, avatar: null, avatarColor: '', initials: '?', isOnline: false, lastSeen: '', about: '' }}
                           previewMessage={req.previewMessage}
                           timestamp={req.timestamp}
                           showActions={false}
@@ -267,7 +281,7 @@ function RequestCard({
   onDecline,
   showActions,
 }: {
-  contact: any;
+  contact: Contact;
   previewMessage: string;
   timestamp: string;
   onAccept?: () => void;

@@ -460,9 +460,9 @@ describe('privacySettingsManager', () => {
       const result = await exportUserSettings('uid1');
 
       expect(result.privacy).toBeDefined();
-      expect(result.privacy.readReceipts).toBe(false);
+      expect(result.privacy!.readReceipts).toBe(false);
       expect(result.security).toBeDefined();
-      expect(result.security.biometricEnabled).toBe(true);
+      expect(result.security!.biometricEnabled).toBe(true);
       expect(result.blocklist).toEqual(['a']);
       expect(result.exportedAt).toBeDefined();
       expect(typeof result.exportedAt).toBe('string');

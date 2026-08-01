@@ -4,6 +4,9 @@
  * Bridges Firebase Auth (client identity) with the quidec_server JWT system.
  * After Firebase login, registers/logs in with the server to obtain a JWT
  * used for Socket.IO authentication and REST API calls.
+ *
+ * Security: Uses Firebase ID tokens (not raw UIDs) to prove identity.
+ * The server verifies the ID token with Firebase Admin SDK before issuing a JWT.
  */
 
 import { auth } from '../firebase';
@@ -34,69 +37,72 @@ export function clearServerToken(): void {
 }
 
 /**
- * Register with the quidec_server using Firebase UID as the identifier.
+ * Register with the server using a Firebase ID token.
  * Called once after first Firebase login to create the server-side user.
  */
 async function registerWithServer(
-  userId: string,
-  displayName: string,
-  email?: string
+  idToken: string,
+  username: string,
+  displayName?: string
 ): Promise<string | null> {
   try {
     const response = await fetch(`${SERVER_URL}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        username: userId,
+        idToken,
+        username,
         displayName,
-        email,
-        password: `firebase_${userId}`, // Server requires a password; we use Firebase for real auth
       }),
     });
 
     if (response.ok) {
       const data = await response.json();
-      logger.info('ServerAuthService', `Registered with server: ${userId}`);
+      logger.info('ServerAuthService', `Registered with server: ${username}`);
       return data.token;
     }
 
     // 409 = already registered — try login instead
     if (response.status === 409) {
-      return await loginWithServer(userId);
+      return await loginWithServer(idToken);
     }
 
     logger.warn('ServerAuthService', `Register failed: ${response.status}`);
     return null;
-  } catch (err: any) {
-    logger.error('ServerAuthService', `Register error: ${err.message}`);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error('ServerAuthService', `Register error: ${message}`);
     return null;
   }
 }
 
 /**
- * Login to the quidec_server using Firebase UID.
+ * Login to the server using a Firebase ID token.
  */
-async function loginWithServer(userId: string): Promise<string | null> {
+async function loginWithServer(idToken: string): Promise<string | null> {
   try {
     const response = await fetch(`${SERVER_URL}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: userId,
-        password: `firebase_${userId}`,
-      }),
+      body: JSON.stringify({ idToken }),
     });
 
     if (response.ok) {
       const data = await response.json();
-      logger.info('ServerAuthService', `Logged in to server: ${userId}`);
+      logger.info('ServerAuthService', `Logged in to server`);
       return data.token;
+    }
+
+    // 404 = not registered — caller should try register
+    if (response.status === 404) {
+      return null;
     }
 
     logger.warn('ServerAuthService', `Login failed: ${response.status}`);
     return null;
-  } catch (err: any) {
-    logger.error('ServerAuthService', `Login error: ${err.message}`);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error('ServerAuthService', `Login error: ${message}`);
     return null;
   }
 }
@@ -124,23 +130,37 @@ export async function ensureServerAuth(): Promise<string | null> {
     clearServerToken();
   }
 
-  // 2. Need Firebase user to derive credentials
+  // 2. Need Firebase user to get ID token
   const firebaseUser = auth.currentUser;
   if (!firebaseUser) {
     logger.warn('ServerAuthService', 'No Firebase user — cannot authenticate with server');
     return null;
   }
 
-  // The Firebase UID is our userId in the server
-  const userId = firebaseUser.displayName || firebaseUser.uid;
-  const displayName = firebaseUser.displayName || userId;
-  const email = firebaseUser.email || undefined;
+  // 3. Get a fresh Firebase ID token (proves identity to server)
+  let idToken: string;
+  try {
+    idToken = await firebaseUser.getIdToken();
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error('ServerAuthService', `Failed to get Firebase ID token: ${message}`);
+    return null;
+  }
 
-  // 3. Register or login with server
-  let token = await registerWithServer(userId, displayName, email);
-  if (token) {
-    setServerToken(token);
-    return token;
+  const userId = firebaseUser.displayName || firebaseUser.uid;
+
+  // 4. Try login first (most common case — user already registered)
+  const loginToken = await loginWithServer(idToken);
+  if (loginToken) {
+    setServerToken(loginToken);
+    return loginToken;
+  }
+
+  // 5. Not registered — create account with server
+  const registerToken = await registerWithServer(idToken, userId, firebaseUser.displayName || undefined);
+  if (registerToken) {
+    setServerToken(registerToken);
+    return registerToken;
   }
 
   logger.error('ServerAuthService', 'Failed to authenticate with server');

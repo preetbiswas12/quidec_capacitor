@@ -4,7 +4,6 @@
  */
 
 import {
-  getAuth,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   signOut,
@@ -21,8 +20,6 @@ import {
   doc,
   setDoc,
   collection,
-  query,
-  where,
   getDocs,
   serverTimestamp,
   deleteDoc,
@@ -30,7 +27,7 @@ import {
 import { db, auth, getFCMToken } from '../firebase';
 import { validateEmail, validatePassword, validateUsername, loginLimiter, registerLimiter } from '../validators';
 import logger from '../logger';
-import { sanitizePathComponent, getCustomUsernameByFirebaseUid, generateUniqueUserId } from './shared';
+import { getCustomUsernameByFirebaseUid, generateUniqueUserId } from './shared';
 import { setUserContext, clearUserContext } from '../errorMonitoring';
 import { ensureKeyPair, encryptUserData } from '../e2ee';
 
@@ -43,20 +40,20 @@ export const authService = {
 
     try {
       validateEmail(email);
-    } catch (err: any) {
-      errors.email = err.message;
+    } catch (err: unknown) {
+      errors.email = err instanceof Error ? err.message : String(err);
     }
 
     try {
       validateUsername(username);
-    } catch (err: any) {
-      errors.username = err.message;
+    } catch (err: unknown) {
+      errors.username = err instanceof Error ? err.message : String(err);
     }
 
     try {
       validatePassword(password);
-    } catch (err: any) {
-      errors.password = err.message;
+    } catch (err: unknown) {
+      errors.password = err instanceof Error ? err.message : String(err);
     }
 
     if (Object.keys(errors).length > 0) {
@@ -65,8 +62,8 @@ export const authService = {
 
     try {
       await registerLimiter.checkLimit(email);
-    } catch (err: any) {
-      return { success: false, errors: { submit: err.message }, message: 'Too many registration attempts' };
+    } catch (err: unknown) {
+      return { success: false, errors: { submit: err instanceof Error ? err.message : String(err) }, message: 'Too many registration attempts' };
     }
 
     try {
@@ -85,7 +82,7 @@ export const authService = {
       try {
         await ensureKeyPair(generatedUserId);
       } catch (e2eeErr) {
-        console.warn('⚠️ E2EE key pair generation during registration failed:', e2eeErr);
+        logger.warn('auth', `E2EE key pair generation during registration failed: ${e2eeErr}`);
       }
 
       const sensitiveFields = await encryptUserData(generatedUserId, { email });
@@ -113,15 +110,17 @@ export const authService = {
 
       setUserContext(user.uid, generatedUserId, email);
 
-      console.log(`✅ User registered: ${username}`);
+      logger.info('auth', `User registered: ${username}`);
       return { success: true, user, uid: user.uid, username: generatedUserId, message: 'Please check your email to verify your account' };
-    } catch (error: any) {
-      console.error('❌ Registration error:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = typeof error === 'object' && error !== null && 'code' in error ? (error as { code: string }).code : undefined;
+      logger.error('auth', `Registration error: ${message}`);
       const registerErrors: Record<string, string> = {};
 
-      if (error.code === 'auth/email-already-in-use') {
+      if (code === 'auth/email-already-in-use') {
         registerErrors.email = 'Email already registered';
-      } else if (error.code === 'auth/weak-password') {
+      } else if (code === 'auth/weak-password') {
         registerErrors.password = 'Password is too weak. Use at least 6 characters';
       } else {
         registerErrors.submit = 'Registration failed. Try again later.';
@@ -136,15 +135,15 @@ export const authService = {
 
     try {
       validateEmail(email);
-    } catch (err: any) {
-      errors.email = err.message;
+    } catch (err: unknown) {
+      errors.email = err instanceof Error ? err.message : String(err);
       return { success: false, emailVerified: null, errors, message: 'Invalid email' };
     }
 
     try {
       await loginLimiter.checkLimit(email);
-    } catch (err: any) {
-      return { success: false, emailVerified: null, errors: { submit: err.message }, message: 'Too many login attempts' };
+    } catch (err: unknown) {
+      return { success: false, emailVerified: null, errors: { submit: err instanceof Error ? err.message : String(err) }, message: 'Too many login attempts' };
     }
 
     try {
@@ -153,14 +152,14 @@ export const authService = {
       const user = userCredential.user;
 
       if (!user.emailVerified) {
-        console.warn('⚠️ User email not verified');
+        logger.warn('auth', 'User email not verified');
         return { success: false, emailVerified: false, message: 'Please verify your email before logging in', user };
       }
 
       const customUsername = await getCustomUsernameByFirebaseUid(user.uid);
 
       if (!customUsername) {
-        console.error('❌ Custom username not found for Firebase UID:', user.uid);
+        logger.error('auth', `Custom username not found for Firebase UID: ${user.uid}`);
         return { success: false, message: 'User profile not found. Please re-register.', user };
       }
 
@@ -175,25 +174,27 @@ export const authService = {
         if (fcmToken) {
           const enc = await encryptUserData(customUsername, { fcmToken }).catch(() => ({}));
           await setDoc(doc(db, 'users', customUsername), { ...enc }, { merge: true });
-          console.log('✅ FCM token saved');
+          logger.info('auth', 'FCM token saved');
         }
       } catch (fcmErr) {
-        console.warn('⚠️ FCM token setup skipped:', fcmErr);
+        logger.warn('auth', `FCM token setup skipped: ${fcmErr}`);
       }
 
       setUserContext(user.uid, customUsername, user.email || undefined);
 
-      console.log(`✅ User logged in: ${user.email}`);
+      logger.info('auth', `User logged in: ${user.email}`);
       return { success: true, user, uid: user.uid, username: customUsername, emailVerified: true };
-    } catch (error: any) {
-      console.error('❌ Login error:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = typeof error === 'object' && error !== null && 'code' in error ? (error as { code: string }).code : undefined;
+      logger.error('auth', `Login error: ${message}`);
       const loginErrors: Record<string, string> = {};
 
-      if (error.code === 'auth/user-not-found') {
+      if (code === 'auth/user-not-found') {
         loginErrors.email = 'No account found with this email';
-      } else if (error.code === 'auth/wrong-password') {
+      } else if (code === 'auth/wrong-password') {
         loginErrors.password = 'Incorrect password';
-      } else if (error.code === 'auth/invalid-credential') {
+      } else if (code === 'auth/invalid-credential') {
         loginErrors.submit = 'Invalid credentials';
       } else {
         loginErrors.submit = 'Login failed. Try again.';
@@ -229,9 +230,10 @@ export const authService = {
       try {
         await user.reload();
         return user;
-      } catch (err: any) {
-        if (err.code === 'auth/user-token-expired' || err.code === 'auth/user-disabled') {
-          logger.warn('authService', `Token expired or user disabled, signing out: ${err.code}`);
+      } catch (err: unknown) {
+        const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code: string }).code : undefined;
+        if (code === 'auth/user-token-expired' || code === 'auth/user-disabled') {
+          logger.warn('authService', `Token expired or user disabled, signing out: ${code}`);
           await signOut(auth);
           return null;
         }
@@ -282,7 +284,7 @@ export const authService = {
     const user = auth.currentUser;
     if (!user) throw new Error('No authenticated user');
 
-    const firestoreUpdates: any = { 
+    const firestoreUpdates: Record<string, unknown> = { 
       updatedAt: serverTimestamp(),
       uid: user.uid,
     };

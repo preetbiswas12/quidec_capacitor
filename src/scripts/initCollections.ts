@@ -4,6 +4,7 @@ import {
   serverTimestamp 
 } from 'firebase/firestore';
 import { db } from '../utils/firebase';
+import logger from '../utils/logger';
 
 /**
  * Initialize Production Collections
@@ -11,7 +12,7 @@ import { db } from '../utils/firebase';
  * Run this once after setting up your Firebase project.
  */
 export async function initializeProductionCollections() {
-  console.log('🚀 Initializing production collections...');
+  logger.info('init', 'Initializing production collections...');
 
   try {
     // 1. Initialize a System document in 'users' to ensure collection exists
@@ -35,8 +36,8 @@ export async function initializeProductionCollections() {
       lastUpdated: serverTimestamp()
     }, { merge: true }).catch(() => {});
 
-    console.log('✅ Production collections initialized successfully.');
+    logger.info('init', 'Production collections initialized successfully.');
   } catch (error) {
-    console.error('❌ Failed to initialize collections:', error);
+    logger.error('init', `Failed to initialize collections: ${error}`);
   }
 }

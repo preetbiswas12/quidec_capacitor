@@ -14,19 +14,19 @@ interface GdprExportData {
   exportedAt: string;
   app: string;
   userId: string;
-  profile: any;
-  friendships: any;
-  friendRequests: any[];
-  conversations: any[];
-  groups: any[];
-  callHistory: any[];
-  statuses: any[];
-  privacySettings: any;
-  blockedUsers: any;
-  deviceSessions: any[];
-  settings: any;
-  localMessages: Record<string, any[]>;
-  queuedMessages: any[];
+  profile: Record<string, unknown>;
+  friendships: Record<string, unknown>;
+  friendRequests: Record<string, unknown>[];
+  conversations: Record<string, unknown>[];
+  groups: Record<string, unknown>[];
+  callHistory: Record<string, unknown>[];
+  statuses: Record<string, unknown>[];
+  privacySettings: Record<string, unknown>;
+  blockedUsers: Record<string, unknown>;
+  deviceSessions: Record<string, unknown>[];
+  settings: Record<string, unknown>;
+  localMessages: Record<string, Record<string, unknown>[]>;
+  queuedMessages: Record<string, unknown>[];
 }
 
 export async function exportAllUserData(userId: string): Promise<GdprExportData> {
@@ -41,7 +41,7 @@ export async function exportAllUserData(userId: string): Promise<GdprExportData>
     getDeviceSessions(userId),
   ]);
 
-  let friendRequests: any[] = [];
+  let friendRequests: Record<string, unknown>[] = [];
   try {
     const requestsRef = collection(db, 'friendRequests');
     const q = query(
@@ -52,33 +52,36 @@ export async function exportAllUserData(userId: string): Promise<GdprExportData>
     const snap = await getDocs(q);
     friendRequests = snap.docs
       .map(d => d.data())
-      .filter((r: any) => r.fromUid === userId || r.toUid === userId);
+      .filter((r: Record<string, unknown>) => (r.fromUid as string) === userId || (r.toUid as string) === userId);
   } catch {
     // ignore
   }
 
-  let groups: any[] = [];
+  let groups: Record<string, unknown>[] = [];
   try {
     const groupsRef = collection(db, 'groups');
     const snap = await getDocs(groupsRef);
     groups = snap.docs
       .map(d => ({ id: d.id, ...d.data() }))
-      .filter((g: any) => g.members?.includes(userId));
+      .filter((g: Record<string, unknown>) => {
+        const members = g.members as string[] | undefined;
+        return members?.includes(userId);
+      });
   } catch {
     // ignore
   }
 
-  let settings: any = null;
+  let settings: Record<string, unknown> | null = null;
   try {
     const settingsSnap = await getDoc(doc(db, 'users', userId, 'settings', 'config'));
     if (settingsSnap.exists()) {
-      settings = settingsSnap.data();
+      settings = settingsSnap.data() as Record<string, unknown>;
     }
   } catch {
     // ignore
   }
 
-  const localMessages: Record<string, any[]> = {};
+  const localMessages: Record<string, Record<string, unknown>[]> = {};
   try {
     const chatIds = await listLocalChatIds(userId);
     if (chatIds.length > 0) {
@@ -89,9 +92,9 @@ export async function exportAllUserData(userId: string): Promise<GdprExportData>
     // ignore
   }
 
-  let queuedMessages: any[] = [];
+  let queuedMessages: Record<string, unknown>[] = [];
   try {
-    queuedMessages = messageQueue.getMessages();
+    queuedMessages = messageQueue.getMessages() as unknown as Record<string, unknown>[];
   } catch {
     // ignore
   }
@@ -101,21 +104,21 @@ export async function exportAllUserData(userId: string): Promise<GdprExportData>
     exportedAt: new Date().toISOString(),
     app: 'Veill (Quidec)',
     userId,
-    profile: profile.status === 'fulfilled' ? profile.value : null,
+    profile: profile.status === 'fulfilled' ? (profile.value as Record<string, unknown>) ?? {} : {},
     friendships: friendshipsDoc.status === 'fulfilled' && friendshipsDoc.value.exists()
-      ? friendshipsDoc.value.data()
-      : null,
+      ? (friendshipsDoc.value.data() as Record<string, unknown>) ?? {}
+      : {},
     friendRequests,
-    conversations: conversations.status === 'fulfilled' ? conversations.value : [],
+    conversations: conversations.status === 'fulfilled' ? (conversations.value as unknown as Record<string, unknown>[]) : [],
     groups,
-    callHistory: callHistory.status === 'fulfilled' ? callHistory.value : [],
+    callHistory: callHistory.status === 'fulfilled' ? (callHistory.value as unknown as Record<string, unknown>[]) : [],
     statuses: statuses.status === 'fulfilled' ? statuses.value : [],
-    privacySettings: privacySettings.status === 'fulfilled' ? privacySettings.value : null,
+    privacySettings: privacySettings.status === 'fulfilled' ? (privacySettings.value as unknown as Record<string, unknown>) ?? {} : {},
     blockedUsers: blockedUsers.status === 'fulfilled' && blockedUsers.value.exists()
-      ? blockedUsers.value.data()
-      : null,
-    deviceSessions: deviceSessions.status === 'fulfilled' ? deviceSessions.value : [],
-    settings,
+      ? (blockedUsers.value.data() as Record<string, unknown>) ?? {}
+      : {},
+    deviceSessions: deviceSessions.status === 'fulfilled' ? (deviceSessions.value as unknown as Record<string, unknown>[]) : [],
+    settings: settings ?? {},
     localMessages,
     queuedMessages,
   };

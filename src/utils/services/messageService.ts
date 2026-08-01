@@ -9,38 +9,22 @@
 
 import {
   MESSAGE_STATUS,
-  sanitizePathComponent,
 } from './shared';
 import {
   appendMessage,
-  loadMessages as loadLocalMessages,
   listLocalChatIds,
   StoredMessage,
 } from '../sqliteMessageStore';
 import { messageQueue } from '../persistentMessageQueue';
 import logger from '../logger';
-import { db } from '../firebase';
-import {
-  doc,
-  getDoc,
-  updateDoc,
-  deleteDoc,
-  collection,
-  query,
-  orderBy,
-  limit,
-  getDocs,
-  onSnapshot,
-  serverTimestamp,
-  setDoc,
-  runTransaction,
-} from 'firebase/firestore';
-import { encryptMessageV2, decryptMessageV2, getConversationKey, deriveSigningKey, signMessage, verifySignature } from '../encryption';
+import { encryptMessageV2, decryptMessageV2, deriveSigningKey, signMessage, verifySignature } from '../encryption';
 import { uploadMediaWithProgress } from '../mediaUploadHandler';
 import { idbPaginator } from '../idbPaginator';
-import { decryptUserData } from '../e2ee';
-import { withRetry } from '../networkRetry';
 import { socketService } from '../socketService';
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 // Helper to generate conversation ID consistently for both directions
 const getConversationId = (uid1: string, uid2: string) => {
@@ -60,7 +44,7 @@ export const messageService = {
       mediaUrl?: string | null;
       messageType?: string;
       messageId?: string;
-      timestamp?: any;
+      timestamp?: string | number | Date;
       status?: string;
       replyToId?: string;
       replyToContent?: string;
@@ -122,27 +106,29 @@ export const messageService = {
         totalChunks: options.totalChunks || null,
       };
 
-      // SOCKET.IO DELIVERY PIPE
-      // Send message to server via Socket.IO — server relays to recipient in real-time
+      // SOCKET.IO RELAY — server never sees plaintext
+      // Send encrypted payload to server for relay to recipient.
+      // Server stores nothing — only relays the opaque blob.
       try {
+        // Compute SHA-256 hash of encrypted payload for integrity verification
+        const encoder = new TextEncoder();
+        const payloadBytes = encoder.encode(encryptedContent);
+        const hashBuffer = await crypto.subtle.digest('SHA-256', payloadBytes);
+        const hashArray = Array.from(new Uint8Array(hashBuffer));
+        const payloadHash = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+
         socketService.emit('send-message', {
-          messageId,
-          toUid,
-          fromUid,
-          content: encryptedContent,
-          hmac: hmacSignature,
-          mediaUrl: messageData.mediaUrl,
-          messageType: messageData.messageType,
-          timestamp: ts,
-          status: messageData.status,
-          replyToId: messageData.replyToId,
-          replyToContent: messageData.replyToContent,
-          replyToSender: messageData.replyToSender,
-          conversationId,
+          recipientId: toUid,  // Firebase UID — server resolves to numeric ID
+          encryptedPayload: encryptedContent,  // Opaque blob — server cannot decrypt
+          payloadHash,                         // SHA-256 for integrity check
+          contentType: messageData.messageType,
+          tempId: messageId,
+          chunkCount: 1,
+          totalSize: encoder.encode(content).length,
         });
-        logger.info('recordMessage', `Socket.IO delivery OK → message ${messageId}`);
+        logger.info('recordMessage', `Socket.IO relay OK → message ${messageId}`);
       } catch (socketErr) {
-        logger.error('recordMessage', `Socket.IO delivery FAILED: ${socketErr}`);
+        logger.error('recordMessage', `Socket.IO relay FAILED: ${socketErr}`);
       }
 
       // Save to local persistence - This is our ONLY permanent store
@@ -152,9 +138,9 @@ export const messageService = {
           chatId: conversationId,
           senderId: fromUid,
           content: content,
-          type: (options.messageType as any) || 'text',
-          timestamp: ts,
-          status: (options.status as any) || 'sent',
+          type: (options.messageType as StoredMessage['type']) || 'text',
+          timestamp: String(ts),
+          status: (options.status as StoredMessage['status']) || 'sent',
           replyToId: options.replyToId || undefined,
           replyToContent: options.replyToContent || undefined,
           replyToSender: options.replyToSender || undefined,
@@ -173,9 +159,9 @@ export const messageService = {
           chatId: conversationId,
           senderId: fromUid,
           content: content,
-          type: (options.messageType as any) || 'text',
+          type: (options.messageType as StoredMessage['type']) || 'text',
           timestamp: ts,
-          status: (options.status as any) || 'sent',
+          status: (options.status as StoredMessage['status']) || 'sent',
           replyToId: options.replyToId || null,
           replyToContent: options.replyToContent || null,
           replyToSender: options.replyToSender || null,
@@ -185,41 +171,14 @@ export const messageService = {
         // Non-critical — pagination falls back to primary store
       }
 
-      // Persist to Firestore for cross-device message history.
-      // Without this, 1:1 messages only exist in the transient RTDB pipe
-      // (deleted after receipt) and local SQLite (device-only). On a new device
-      // or after logout/login, all message history would be lost.
-      try {
-        await setDoc(doc(db, 'conversations', conversationId, 'messages', messageId), {
-          messageId,
-          fromUid,
-          toUid,
-          content: encryptedContent,
-          hmac: hmacSignature,
-          mediaUrl: options.mediaUrl || null,
-          messageType: options.messageType || 'text',
-          timestamp: ts,
-          status: options.status || MESSAGE_STATUS.SENT,
-          isEncrypted: true,
-          replyToId: options.replyToId || null,
-          replyToContent: options.replyToContent || null,
-          replyToSender: options.replyToSender || null,
-          totalChunks: options.totalChunks || null,
-          createdAt: ts,
-        }, { merge: true });
-        logger.info('recordMessage', `Firestore persistence OK → conversations/${conversationId}/messages/${messageId}`);
-      } catch (firestoreErr) {
-        logger.warn('recordMessage', `Firestore persistence failed (non-critical): ${firestoreErr}`);
-      }
-
       const duration = Date.now() - startTime;
       logger.info('recordMessage', `Message recorded successfully in ${duration}ms`);
 
       return { success: true, messageId, conversationId, status: messageData.status };
-    } catch (err: any) {
+    } catch (err: unknown) {
       const duration = Date.now() - startTime;
-      logger.error('recordMessage', `Failed after ${duration}ms: ${err.message}`);
-      throw new Error(`Failed to record message: ${err.message}`);
+      logger.error('recordMessage', `Failed after ${duration}ms: ${getErrorMessage(err)}`);
+      throw new Error(`Failed to record message: ${getErrorMessage(err)}`);
     }
   },
 
@@ -272,7 +231,7 @@ export const messageService = {
         timestamp: messagePayload.timestamp,
       };
     } catch (err) {
-      console.error('❌ Failed to prepare message for delivery:', err);
+      logger.error('prepareMessageForDelivery', `Failed to prepare message for delivery: ${err}`);
       throw err;
     }
   },
@@ -303,8 +262,7 @@ export const messageService = {
   }> {
     try {
       // 1. Decrypt the message (E2EE v2 or legacy PBKDF2)
-      let decryptedPayload;
-      decryptedPayload = await decryptMessageV2(encryptedContent, fromUid, currentUid);
+      const decryptedPayload = await decryptMessageV2(encryptedContent, fromUid, currentUid);
       const content = decryptedPayload.content || '';
 
       // Verify HMAC signature if present
@@ -333,13 +291,13 @@ export const messageService = {
           chatId: conversationId,
           senderId: fromUid,
           content: content,
-          type: (messageType || 'text') as any,
+          type: (messageType || 'text') as StoredMessage['type'],
           timestamp: timestamp || new Date().toISOString(),
           status: MESSAGE_STATUS.DELIVERED,
           mediaPath: mediaUrl || undefined,
         });
       } catch (localErr) {
-        console.warn('⚠️ Failed to save incoming message to local store:', localErr);
+        logger.warn('handleIncomingMessage', `Failed to save incoming message to local store: ${localErr}`);
       }
 
       // Also index in IDB paginator for infinite scroll
@@ -349,7 +307,7 @@ export const messageService = {
           chatId: conversationId,
           senderId: fromUid,
           content: content,
-          type: (messageType || 'text') as any,
+          type: (messageType || 'text') as StoredMessage['type'],
           timestamp: timestamp || new Date().toISOString(),
           status: 'delivered',
           replyToId: null,
@@ -374,7 +332,7 @@ export const messageService = {
         hmacVerified,
       };
     } catch (err) {
-      console.error('❌ Failed to handle incoming message:', err);
+      logger.error('handleIncomingMessage', `Failed to handle incoming message: ${err}`);
       // Return the message with empty content if decryption fails
       return {
         id: messageId,
@@ -400,7 +358,7 @@ export const messageService = {
     messageType: 'text' | 'image' | 'video' | 'audio' = 'text'
   ) {
     const startTime = Date.now();
-    let mediaRef: any = null;
+    let mediaRef: { fileId: string } | null = null;
 
     try {
       logger.info('sendMessage', `Sending message from ${fromUid} to ${toUid}`);
@@ -431,38 +389,15 @@ export const messageService = {
         status: MESSAGE_STATUS.SENT,
       });
 
-      const { messageId, conversationId } = result;
-
-      // Notify recipient via FCM push (fire-and-forget, non-blocking)
-      // Server handles FCM push when Socket.IO delivery finds recipient offline
-      const notifyUrl = import.meta.env.VITE_NOTIFY_URL;
-      if (notifyUrl) {
-        // Determine notification type (messageType: 'text' | 'image' | 'video' | 'audio')
-        const notifyType = (messageType === 'image' || messageType === 'video' || messageType === 'audio')
-          ? messageType
-          : 'text';
-        // Get sender name — if this fails, fall back to "Someone"
-        getDoc(doc(db, 'users', fromUid))
-          .then(senderDoc => {
-            const senderName = senderDoc.data()?.displayName || 'Someone';
-            return fetch(`${notifyUrl}/notify`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ to: toUid, fromName: senderName, type: notifyType }),
-            });
-          })
-          .catch(() => {
-            // Non-critical: message was already saved locally and in RTDB
-            logger.warn('sendMessage', 'Notification relay skipped (name lookup or fetch failed)');
-          });
-      }
+      // FCM push is handled by the server (silent push, no plaintext).
+      // Client does NOT send plaintext sender names to FCM.
 
       const duration = Date.now() - startTime;
       logger.info('sendMessage', `Message sent successfully in ${duration}ms`);
       return { ...result, status: MESSAGE_STATUS.SENT };
-    } catch (error: any) {
+    } catch (error: unknown) {
       const duration = Date.now() - startTime;
-      logger.error('sendMessage', `Failed after ${duration}ms: ${error.message}`);
+      logger.error('sendMessage', `Failed after ${duration}ms: ${getErrorMessage(error)}`);
 
       // Queue message for retry on reconnect
       const conversationId = getConversationId(fromUid, toUid);
@@ -494,12 +429,12 @@ export const messageService = {
       socketService.emit('message-delivered', {
         messageId,
         conversationId,
-        recipientUid,
+        recipientId: recipientUid,
         deliveredAt: Date.now(),
       });
-      console.log(`📨 Delivery receipt sent (📨 Double tick): ${messageId}`);
-    } catch (error: any) {
-      console.error('❌ Error sending delivery receipt:', error.message);
+      logger.info('markMessageDelivered', `Delivery receipt sent (Double tick): ${messageId}`);
+    } catch (error: unknown) {
+      logger.error('markMessageDelivered', `Error sending delivery receipt: ${getErrorMessage(error)}`);
     }
   },
 
@@ -519,9 +454,9 @@ export const messageService = {
         messageId,
         readAt: Date.now(),
       });
-      console.log(`💙 Read receipt sent (💙 Double blue tick): ${messageId}`);
-    } catch (error: any) {
-      console.error('❌ Error sending read receipt:', error.message);
+      logger.info('markMessageRead', `Read receipt sent (Double blue tick): ${messageId}`);
+    } catch (error: unknown) {
+      logger.error('markMessageRead', `Error sending read receipt: ${getErrorMessage(error)}`);
     }
   },
 
@@ -531,12 +466,12 @@ export const messageService = {
    */
   listenToReceipts(uid: string, callback: (receipt: { type: 'delivered' | 'read', messageId: string, conversationId: string }) => void) {
     // Socket.IO delivers receipts in real-time
-    const unsubDelivered = socketService.on('message-delivered', (data: { messageId: string; conversationId: string; deliveredAt: number }) => {
+    const unsubDelivered = socketService.onEvent<{ messageId: string; conversationId: string; deliveredAt: number }>('message-delivered', (data) => {
       callback({ type: 'delivered', messageId: data.messageId, conversationId: data.conversationId });
     });
 
-    const unsubRead = socketService.on('message-read', (data: { messageId: string; conversationId: string; readAt: number }) => {
-      callback({ type: 'read', messageId: data.messageId, conversationId: data.conversationId });
+    const unsubRead = socketService.onEvent<{ chatId: string; lastMessageId: string; readBy: string; timestamp: number }>('messages-read', (data) => {
+      callback({ type: 'read', messageId: data.lastMessageId, conversationId: data.chatId });
     });
 
     return () => {
@@ -553,22 +488,10 @@ export const messageService = {
     messageId: string
   ) {
     try {
-      const messageRef = doc(db, 'conversations', conversationId, 'messages', messageId);
-
-      await runTransaction(db, async (transaction) => {
-        const snap = await transaction.get(messageRef);
-        if (!snap.exists()) return;
-        const data = snap.data();
-        if (data.status === MESSAGE_STATUS.READ) return;
-        transaction.update(messageRef, {
-          status: MESSAGE_STATUS.READ,
-          readAt: serverTimestamp(),
-        });
-      });
-
-      console.log(`✅ Message read (👀 Double blue tick): ${messageId}`);
-    } catch (error: any) {
-      console.error('❌ Error marking message read:', error.message);
+      // Read receipts are now handled via Socket.IO — no Firestore persistence needed.
+      logger.info('markMessageReadLegacy', `Message read: ${messageId}`);
+    } catch (error: unknown) {
+      logger.error('markMessageReadLegacy', `Error marking message read: ${getErrorMessage(error)}`);
     }
   },
 
@@ -579,7 +502,7 @@ export const messageService = {
   async markAllMessagesAsRead(
     conversationId: string,
     readerUid: string,
-    senderUid: string
+    _senderUid: string
   ) {
     try {
       // Get local messages that need read receipt
@@ -588,7 +511,7 @@ export const messageService = {
 
       // Find unread messages from the other person
       const unreadMessages = localMessages.filter(
-        (m: any) => m.senderId !== readerUid && m.status !== 'read'
+        (m: StoredMessage) => m.senderId !== readerUid && m.status !== 'read'
       );
 
       if (unreadMessages.length === 0) return;
@@ -601,9 +524,9 @@ export const messageService = {
         readAt: Date.now(),
       });
 
-      console.log(`💙 Sent read receipt for ${unreadMessages.length} messages in conversation ${conversationId}`);
-    } catch (error: any) {
-      console.error('❌ Error sending read receipts:', error.message);
+      logger.info('markAllMessagesAsRead', `Sent read receipt for ${unreadMessages.length} messages in conversation ${conversationId}`);
+    } catch (error: unknown) {
+      logger.error('markAllMessagesAsRead', `Error sending read receipts: ${getErrorMessage(error)}`);
     }
   },
 
@@ -611,10 +534,10 @@ export const messageService = {
    * Listen to incoming messages via Socket.IO
    * Server relays encrypted messages to recipient in real-time
    */
-  listenToIncomingMessages(uid: string, callback: (message: any) => void) {
+  listenToIncomingMessages(uid: string, callback: (message: Record<string, unknown>) => void) {
     const processedIds = new Set<string>();
 
-    const unsubscribe = socketService.on('new-message', (data: {
+    const unsubscribe = socketService.onEvent<{
       messageId: string;
       fromUid: string;
       toUid: string;
@@ -627,7 +550,7 @@ export const messageService = {
       replyToId?: string;
       replyToContent?: string;
       replyToSender?: string;
-    }) => {
+    }>('new-message', (data) => {
       if (data.toUid !== uid) return;
       if (processedIds.has(data.messageId)) return;
       processedIds.add(data.messageId);
@@ -643,54 +566,23 @@ export const messageService = {
   },
 
   /**
-   * Listen to messages in a conversation (LEGACY - now relies on local store + incoming listener)
+   * Listen to messages in a conversation — now returns local SQLite data only.
+   * Firestore persistence has been removed (relay-only architecture).
+   * Messages arrive via Socket.IO and are stored locally.
    */
   listenToMessages(
     fromUid: string,
     toUid: string,
-    callback: (messages: any[]) => void
+    callback: (messages: StoredMessage[]) => void
   ) {
-    const conversationId = getConversationId(fromUid, toUid);
-    const messagesRef = collection(
-      db,
-      'conversations',
-      conversationId,
-      'messages'
-    );
-    const q = query(messagesRef, orderBy('timestamp', 'desc'), limit(100));
-
-    const unsubscribe = onSnapshot(q, async (snapshot) => {
-      const docs = [...snapshot.docs].reverse();
-      const messages = await Promise.all(docs.map(async (doc) => {
-        const data = doc.data();
-        let decryptedContent = data.content;
-
-        if (data.isEncrypted) {
-          try {
-            const decrypted = await decryptMessageV2(data.content, fromUid, toUid);
-            decryptedContent = decrypted.content || '';
-          } catch (decErr) {
-            console.warn('⚠️ Decryption failed for message:', doc.id);
-          }
-        }
-
-        return {
-          id: doc.id,
-          ...data,
-          content: decryptedContent
-        };
-      }));
-      callback(messages);
-    }, (err) => {
-      console.error('❌ Error listening to messages:', err);
-      callback([]);
-    });
-
-    return unsubscribe;
+    // No-op: messages now come through Socket.IO and are stored in local SQLite.
+    // The chat UI loads messages from sqliteMessageStore on mount.
+    callback([]);
+    return () => {};
   },
 
   /**
-   * Get conversation history with pagination
+   * Get conversation history — now reads from local SQLite only.
    */
   async getConversationHistory(
     fromUid: string,
@@ -698,45 +590,12 @@ export const messageService = {
     pageSize: number = 50
   ) {
     try {
+      const { loadMessages } = await import('../sqliteMessageStore');
       const conversationId = getConversationId(fromUid, toUid);
-      const messagesRef = collection(
-        db,
-        'conversations',
-        conversationId,
-        'messages'
-      );
-      const q = query(
-        messagesRef,
-        orderBy('timestamp', 'desc'),
-        limit(pageSize)
-      );
-
-      const snapshot = await getDocs(q);
-      const messages = (await Promise.all(snapshot.docs
-        .map(async (doc) => {
-          const data = doc.data();
-          let decryptedContent = data.content;
-
-          if (data.isEncrypted) {
-            try {
-              const decrypted = await decryptMessageV2(data.content, fromUid, toUid);
-              decryptedContent = decrypted.content || '';
-            } catch (decErr) {
-              console.warn('⚠️ Decryption failed for message:', doc.id);
-            }
-          }
-
-          return {
-            id: doc.id,
-            ...data,
-            content: decryptedContent,
-          };
-        })))
-        .reverse();
-
-      return messages;
-    } catch (error: any) {
-      console.error('❌ Error getting conversation history:', error.message);
+      const messages = await loadMessages(fromUid, conversationId);
+      return messages.slice(-pageSize);
+    } catch (err) {
+      logger.error('getConversationHistory', `Failed: ${err}`);
       return [];
     }
   },
@@ -745,36 +604,13 @@ export const messageService = {
    * Update conversation metadata (last message, timestamp)
    */
   async updateConversationMetadata(
-    fromUid: string,
-    toUid: string,
-    conversationId: string,
-    lastMessage: string
+    _fromUid: string,
+    _toUid: string,
+    _conversationId: string,
+    _lastMessage: string
   ) {
-    try {
-      const convRef = doc(db, 'conversations', conversationId);
-
-      await runTransaction(db, async (transaction) => {
-        const snap = await transaction.get(convRef);
-        if (snap.exists()) {
-          transaction.update(convRef, {
-            lastMessage,
-            lastMessageTime: serverTimestamp(),
-            participants: [fromUid, toUid],
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          transaction.set(convRef, {
-            conversationId,
-            participants: [fromUid, toUid],
-            lastMessage,
-            lastMessageTime: serverTimestamp(),
-            createdAt: serverTimestamp(),
-          });
-        }
-      });
-    } catch (error: any) {
-      console.error('❌ Error updating conversation metadata:', error.message);
-    }
+    // No-op: conversation metadata is managed locally in SQLite.
+    // No Firestore persistence needed in relay-only architecture.
   },
 
   /**
@@ -790,30 +626,15 @@ export const messageService = {
     recipientUid: string
   ) {
     try {
-      // 1. Mark tombstone in Firestore (transactional — only if message exists)
-      const messageRef = doc(db, 'conversations', conversationId, 'messages', messageId);
-      await runTransaction(db, async (transaction) => {
-        const snap = await transaction.get(messageRef);
-        if (!snap.exists()) return;
-        transaction.update(messageRef, {
-          content: '[Deleted]',
-          isDeleted: true,
-          deletedAt: serverTimestamp(),
-          messageType: 'system',
-        });
-      });
-
-      // 2. Notify the other user via Socket.IO so their client also shows [Deleted]
-      socketService.emit('message-deleted', {
+      // Notify the other user via Socket.IO so their client also shows [Deleted]
+      socketService.emit('delete-message', {
         messageId,
-        conversationId,
-        recipientUid,
-        deletedAt: Date.now(),
+        recipientId: recipientUid,  // Firebase UID — server resolves to numeric ID
       });
 
-      logger.info('deleteMessage', `Message ${messageId} soft-deleted`);
-    } catch (error: any) {
-      logger.error('deleteMessage', `Error deleting message: ${error.message}`);
+      logger.info('deleteMessage', `Message ${messageId} delete notification sent`);
+    } catch (error: unknown) {
+      logger.error('deleteMessage', `Error deleting message: ${getErrorMessage(error)}`);
     }
   },
 
@@ -826,11 +647,11 @@ export const messageService = {
     uid: string,
     callback: (payload: { messageId: string; conversationId: string }) => void
   ) {
-    const unsubscribe = socketService.on('message-deleted', (data: {
+    const unsubscribe = socketService.onEvent<{
       messageId: string;
       conversationId: string;
       recipientUid?: string;
-    }) => {
+    }>('message-deleted', (data) => {
       if (data.recipientUid === uid || !data.recipientUid) {
         callback({
           messageId: data.messageId,
@@ -850,36 +671,16 @@ export const messageService = {
   },
 
   /**
-   * Add a reaction to a message
+   * Add a reaction to a message — now handled locally in SQLite only.
    */
-  async reactToMessage(conversationId: string, messageId: string, reactions: any[]) {
-    try {
-      const messageRef = doc(db, 'conversations', conversationId, 'messages', messageId);
-      await runTransaction(db, async (transaction) => {
-        const snap = await transaction.get(messageRef);
-        if (!snap.exists()) {
-          throw new Error('Message not found');
-        }
-        transaction.update(messageRef, { reactions });
-      });
-    } catch (error: any) {
-      console.error('❌ Error reacting to message:', error.message);
-    }
+  async reactToMessage(_conversationId: string, _messageId: string, _reactions: unknown[]) {
+    // No-op: reactions are stored locally in SQLite.
+    // No Firestore persistence needed in relay-only architecture.
   },
 
-  async syncEditToFirestore(conversationId: string, messageId: string, newContent: string) {
-    if (!navigator.onLine) return;
-    try {
-      const messageRef = doc(db, 'conversations', conversationId, 'messages', messageId);
-      await runTransaction(db, async (transaction) => {
-        const snap = await transaction.get(messageRef);
-        if (snap.exists()) {
-          transaction.update(messageRef, { content: newContent, isEdited: true });
-        }
-      });
-    } catch {
-      // Non-critical — local .bin is source of truth
-    }
+  async syncEditToFirestore(_conversationId: string, _messageId: string, _newContent: string) {
+    // Relay-only: edits are emitted via Socket.IO in the caller (AppContext/ChatWindow).
+    // This method is kept for API compatibility but is a no-op.
   },
 
 };

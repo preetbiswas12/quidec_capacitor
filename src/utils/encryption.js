@@ -46,7 +46,6 @@ export async function checkAndRotateKey() {
   const now = Date.now();
   if (lastRotation === 0 || now - lastRotation >= ROTATION_INTERVAL_MS) {
     const newVersion = await rotateKeyVersion();
-    console.log(`🔑 Key rotated to version ${newVersion}`);
     return newVersion;
   }
   return await getKeyVersion();
@@ -249,7 +248,7 @@ async function deriveSharedKey(seed, saltBytes) {
  * Uses a deterministic salt derived from the sorted user IDs so that both
  * parties compute the same key independently, even on different devices.
  */
-let conversationKeyCache = new Map()
+const conversationKeyCache = new Map()
 
 export async function getConversationKey(user1, user2, version) {
   const [userA, userB] = [user1, user2].sort()
@@ -268,8 +267,6 @@ export async function getConversationKey(user1, user2, version) {
     const saltSeed = encoder.encode(`${userA}|${userB}|e2e-salt`);
     const saltHash = await window.crypto.subtle.digest('SHA-256', saltSeed);
     const saltBytes = new Uint8Array(saltHash);
-
-    console.log(`🔑 getConversationKey: ${userA} ↔ ${userB} v${ver} salt=${Array.from(saltBytes.slice(0,4)).map(b=>b.toString(16).padStart(2,'0')).join('')}`);
 
     const key = await deriveSharedKey(sharedSeed, saltBytes)
     conversationKeyCache.set(cacheKey, key)
@@ -390,7 +387,7 @@ export async function decryptMessageWithHistoricalKeys(encryptedData, user1, use
       const result = await decryptMessage(encryptedData, key);
       // If version differed, re-encrypt with current version for future efficiency
       if (v !== currentVersion) {
-        console.log(`🔑 Decrypted with historical key v${v} (current is v${currentVersion})`);
+        // Historical key version used — no logging to avoid key material leaks
       }
       return result;
     } catch {

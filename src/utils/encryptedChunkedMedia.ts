@@ -1,63 +1,45 @@
 /**
- * Encrypted Chunked Media Storage
- * Stores media and messages in chunks with AES-256 encryption and SHA-256 hashing
- * Files are stored as encrypted chunks, decrypted on-demand for display
+ * Encrypted Media Storage — .veill File Format
  *
- * Storage: Server Socket.IO (temporary relay) → Local SQLite (permanent cache)
- * Sender uploads encrypted chunks to server via Socket.IO
- * Recipient downloads + decrypts + caches locally
- * After local cache confirmed, chunks deleted from server
+ * All media is encrypted client-side into a single .veill file.
+ * The .veill file is sent to the server (which never sees plaintext).
+ * Recipient downloads the .veill file and decrypts locally.
+ *
+ * Flow:
+ *   Sender:   binary data → encrypt → .veill file → upload to server
+ *   Server:   stores .veill blob on disk (encrypted, never decrypted)
+ *   Receiver: download .veill → decrypt → display
  */
 
-import { Filesystem, Directory, Encoding } from '@capacitor/filesystem'
-import { getConversationKey, getKeyVersion } from './encryption.js'
-import { getSessionKey, ensureKeyPair } from './e2ee'
 import {
-  uploadChunkToServer,
-  uploadChunkMetadata,
-  fetchChunkFromServer,
-  fetchMetadataFromServer,
-  isChunkRelayConfigured,
-  deleteChunksFromServer,
-  type ChunkRelayInfo,
-} from './socketChunkRelay'
+  writeFile as extWriteFile,
+  readFile as extReadFile,
+  deleteFile as extDeleteFile,
+  readdir as extReaddir,
+} from './externalStorage';
+import {
+  uploadVeillToServer,
+  fetchVeillFromServer,
+  deleteVeillFromServer,
+  isVeillRelayConfigured,
+} from './socketChunkRelay';
+import {
+  encryptToVeill,
+  decryptVeill,
+  sha256Hex,
+  type VeillPayload,
+} from './veillFormat';
+import logger from './logger';
 
+// ─── Helpers ─────────────────────────────────────────────────────────────────
 
-export interface ChunkMetadata {
-  fileId: string // Unique identifier for the media file
-  chunkIndex: number // Which chunk this is (0, 1, 2, ...)
-  totalChunks: number // Total number of chunks for this file
-  chunkHash: string // SHA-256 hash of this chunk
-  chunkSize: number // Size of this chunk in bytes
-  mediaType: 'image' | 'video' | 'audio' | 'message' | 'document' // Type of media
-  originalName?: string // Original filename
-  timestamp: number // When created
-  keyVersion?: number // Key version used for encryption
-  encryption: {
-    algorithm: 'AES-256-GCM'
-    iv: string // Base64 encoded
-    salt: string // Base64 encoded
-  }
-}
-
-// Chunk size: 128KB (Small enough for reliable Firestore writes, well under 1MB doc limit)
-const CHUNK_SIZE = 128 * 1024
-
-const MEDIA_PATHS = {
-  CHUNKS: 'media/chunks',
-  METADATA: 'media/metadata',
-  TEMP: 'temp',
-}
-
-/** Wrap any Uint8Array into a guaranteed ArrayBuffer-backed one for Web Crypto */
-function toArrayBuffer(src: Uint8Array): Uint8Array<ArrayBuffer> {
+function toArrayBuffer(src: Uint8Array): ArrayBuffer {
   const buffer = new ArrayBuffer(src.length);
   const out = new Uint8Array(buffer);
   out.set(src);
-  return out;
+  return buffer;
 }
 
-/** Race a promise against a timeout — prevents hanging on web Filesystem API */
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return Promise.race([
     promise,
@@ -67,615 +49,285 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   ]);
 }
 
-/**
- * Generate SHA-256 hash for data integrity verification
- */
-export async function generateSHA256Hash(data: Uint8Array): Promise<string> {
-  try {
-    const hashBuffer = await window.crypto.subtle.digest('SHA-256', toArrayBuffer(data))
-    const hashArray = Array.from(new Uint8Array(hashBuffer))
-    return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('')
-  } catch (err) {
-    console.error('❌ SHA-256 hash generation failed:', err)
-    throw err
-  }
-}
+// ─── Storage Paths ───────────────────────────────────────────────────────────
+// All media lives in the app's external files directory (app-private, no MANAGE_EXTERNAL_STORAGE needed).
+// Android: /storage/emulated/0/Android/data/com.veill.veill/media/...
+// iOS:     <app-sandbox>/Documents/media/...
+// This keeps media invisible to other apps and file managers.
+
+const MEDIA_PATHS = {
+  VEILL: 'media/veill',       // .veill encrypted container files
+  METADATA: 'media/metadata', // JSON metadata for each .veill file
+  CHUNKS: 'media/chunks',     // Temporary chunk storage during upload/download
+};
+
+// ─── Encrypt & Store ─────────────────────────────────────────────────────────
 
 /**
- * Split media into chunks and encrypt each chunk
- * Returns file metadata and chunk references
+ * Encrypt binary data into a .veill file and store locally + upload to server.
+ * Returns file metadata for the message.
  */
-export async function saveEncryptedMediaChunks(
+export async function saveEncryptedMedia(
   binaryData: Uint8Array,
-  mediaType: 'image' | 'video' | 'audio' | 'message' | 'document',
-  user1: string,
-  user2: string,
-  originalName?: string,
-  onChunkProgress?: (chunkIndex: number, totalChunks: number) => void
+  mediaType: VeillPayload['mediaType'],
+  mimeType: string,
+  originalName: string,
+  senderUserId: string,
+  recipientUserId: string,
+  onProgress?: (stage: string, percent?: number) => void
 ): Promise<{
-  fileId: string
-  totalChunks: number
-  metadata: ChunkMetadata[]
-  fileHash: string
+  fileId: string;
+  hash: string;
+  fileSize: number;
 }> {
   try {
-    // Get encryption key: E2EE v2 session key, fallback to PBKDF2 conversation key
-    let encryptionKey = await getSessionKey(user1, user2);
-    if (!encryptionKey) {
-      try { await ensureKeyPair(user1); } catch { /* best effort */ }
-      encryptionKey = await getSessionKey(user1, user2);
-    }
-    if (!encryptionKey) {
-      encryptionKey = await getConversationKey(user1, user2);
-    }
-    if (!encryptionKey) {
-      throw new Error('No encryption key available for media');
-    }
+    onProgress?.('encrypting');
 
     // Generate unique file ID
-    const fileId = `${mediaType}_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
+    const fileId = `${mediaType}_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
-    // Calculate total chunks
-    const totalChunks = Math.ceil(binaryData.length / CHUNK_SIZE)
+    // Compute hash
+    const hash = await sha256Hex(binaryData);
 
-    // Generate overall file hash before chunking
-    const fileHash = await generateSHA256Hash(binaryData)
+    // Encrypt to .veill format
+    const veillData = await encryptToVeill(
+      binaryData,
+      mediaType,
+      mimeType,
+      originalName,
+      senderUserId,
+      recipientUserId
+    );
 
-    const chunkMetadataArray: ChunkMetadata[] = []
+    onProgress?.('saving');
 
-    // Process each chunk
-    for (let i = 0; i < totalChunks; i++) {
-      const start = i * CHUNK_SIZE
-      const end = Math.min(start + CHUNK_SIZE, binaryData.length)
-      const chunkData = binaryData.slice(start, end)
+    // Store locally
+    const veillPath = `${MEDIA_PATHS.VEILL}/${fileId}.veill`;
+    const metadataPath = `${MEDIA_PATHS.METADATA}/${fileId}.json`;
+    const metadata: VeillPayload = {
+      mediaType,
+      mimeType,
+      originalName,
+      hash,
+      data: '', // Don't store plaintext data locally — just metadata
+      createdAt: new Date().toISOString(),
+    };
 
-      // Generate chunk hash before encryption
-      const chunkHash = await generateSHA256Hash(chunkData)
+    // Convert .veill binary to base64 for Capacitor filesystem
+    let binary = '';
+    for (let i = 0; i < veillData.length; i += 8192) {
+      binary += String.fromCharCode.apply(null, Array.from(veillData.subarray(i, i + 8192)));
+    }
+    const veillBase64 = btoa(binary);
 
-      // Generate random IV for this chunk
-      const iv = window.crypto.getRandomValues(new Uint8Array(12))
-      const salt = window.crypto.getRandomValues(new Uint8Array(16))
-      const usedKeyVersion = await getKeyVersion();
+    await withTimeout(
+      extWriteFile(veillPath, veillBase64, 'base64'),
+      10000,
+      'Local FS write .veill'
+    );
 
-      // Encrypt chunk
-      const encryptedChunk = await window.crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv },
-        encryptionKey,
-        toArrayBuffer(chunkData)
-      )
+    await withTimeout(
+      extWriteFile(metadataPath, JSON.stringify({ ...metadata, fileId }), 'utf8'),
+      10000,
+      'Local FS write metadata'
+    );
 
-      // Create chunk metadata
-      const metadata: ChunkMetadata = {
-        fileId,
-        chunkIndex: i,
-        totalChunks,
-        chunkHash,
-        chunkSize: chunkData.length,
-        mediaType,
-        originalName,
-        timestamp: Date.now(),
-        keyVersion: usedKeyVersion,
-        encryption: {
-          algorithm: 'AES-256-GCM',
-          iv: btoa(String.fromCharCode.apply(null, Array.from(iv))),
-          salt: btoa(String.fromCharCode.apply(null, Array.from(salt))),
-        },
+    onProgress?.('uploading');
+
+    // Upload to server (fire-and-forget)
+    if (isVeillRelayConfigured()) {
+      // Convert .veill binary to base64 for Socket.IO transfer
+      let binary = '';
+      for (let i = 0; i < veillData.length; i += 8192) {
+        binary += String.fromCharCode.apply(null, Array.from(veillData.subarray(i, i + 8192)));
       }
+      const veillBase64 = btoa(binary);
 
-      // Robust Base64 conversion to avoid "Maximum call stack size exceeded"
-      const chunkUint8 = new Uint8Array(encryptedChunk)
-      let binary = ''
-      for (let j = 0; j < chunkUint8.byteLength; j++) {
-        binary += String.fromCharCode(chunkUint8[j])
-      }
-      const encryptedChunkBase64 = btoa(binary)
-
-      // 1. Write encrypted chunk to local filesystem FIRST (fast, reliable — sender reads from here)
-      const chunkPath = `${MEDIA_PATHS.CHUNKS}/${fileId}_chunk_${i}`
-      const metadataPath = `${MEDIA_PATHS.METADATA}/${fileId}_chunk_${i}.json`
-      await withTimeout(
-        Filesystem.writeFile({
-          path: chunkPath,
-          data: encryptedChunkBase64,
-          directory: Directory.Documents,
-          recursive: true,
-          encoding: Encoding.UTF8,
-        }),
-        10000,
-        `Local FS write chunk ${i}`
-      )
-      await withTimeout(
-        Filesystem.writeFile({
-          path: metadataPath,
-          data: JSON.stringify(metadata),
-          directory: Directory.Documents,
-          recursive: true,
-          encoding: Encoding.UTF8,
-        }),
-        10000,
-        `Local FS metadata write chunk ${i}`
-      )
-
-      // 2. Upload to Server (temporary relay — deleted after recipient downloads)
-      //    Fire-and-forget: local FS write already succeeded, sender doesn't need to wait
-      if (isChunkRelayConfigured()) {
-        uploadChunkToServer(encryptedChunkBase64, fileId, i).then((uploadResult) => {
-          console.log(`☁️ Chunk ${i + 1}/${totalChunks} uploaded to Server: ${uploadResult.publicId}`);
-        }).catch((cloudErr: any) => {
-          console.error(`❌ Server upload failed for chunk ${i}: ${cloudErr.message || cloudErr}`);
-        });
-      }
-
-      chunkMetadataArray.push(metadata)
-
-      console.log(`✅ Chunk ${i + 1}/${totalChunks} encrypted and saved for ${fileId}`)
-
-      if (onChunkProgress) onChunkProgress(i + 1, totalChunks);
+      uploadVeillToServer(veillBase64, fileId, recipientUserId, mimeType, originalName, binaryData.length)
+        .then(() => logger.info('media', `☁️ .veill uploaded to server: ${fileId}`))
+        .catch((err: unknown) => logger.error('media', `❌ Server upload failed: ${err instanceof Error ? err.message : String(err)}`));
     }
 
-    // 3. Upload metadata to Server (so receiver can fetch it)
-    if (isChunkRelayConfigured()) {
-      uploadChunkMetadata(chunkMetadataArray, fileId).then((result) => {
-        console.log(`☁️ Metadata uploaded to Server: ${result.publicId}`);
-      }).catch((err: any) => {
-        console.error(`❌ Server metadata upload failed for ${fileId}:`, err.message || err);
-      });
-    }
+    onProgress?.('done');
 
-    return {
-      fileId,
-      totalChunks,
-      metadata: chunkMetadataArray,
-      fileHash,
-    }
+    return { fileId, hash, fileSize: binaryData.length };
   } catch (err) {
-    console.error('❌ Failed to save encrypted media chunks:', err)
-    throw err
+    logger.error('media', '❌ Failed to save encrypted media:', err);
+    throw err;
   }
 }
 
+// ─── Retrieve & Decrypt ──────────────────────────────────────────────────────
+
 /**
- * Retrieve and decrypt all chunks for a media file
- * Verifies chunk integrity using SHA-256 hashes
- * Falls back to historical key versions if current key fails
+ * Retrieve and decrypt a .veill file.
+ * Checks local cache first, then fetches from server.
  */
 export async function retrieveDecryptedMedia(
   fileId: string,
-  user1: string,
-  user2: string
+  recipientUserId: string,
+  senderUserId: string
 ): Promise<{
-  data: Uint8Array
-  mediaType: string
-  fileHash: string
-  verified: boolean
+  data: Uint8Array;
+  mediaType: string;
+  mimeType: string;
+  originalName: string;
+  hash: string;
+  verified: boolean;
 }> {
-  const MAX_KEY_VERSIONS = 7;
-  const currentVersion = await getKeyVersion();
+  let veillData: Uint8Array | null = null;
 
-  // Try to detect stored key version from first chunk metadata
-  let storedVersion: number | undefined;
+  // 1. Try local cache first
   try {
-    const firstMetadataPath = `${MEDIA_PATHS.METADATA}/${fileId}_chunk_0.json`
-    const metadataFile = await withTimeout(
-      Filesystem.readFile({ path: firstMetadataPath, directory: Directory.Documents, encoding: Encoding.UTF8 }),
-      3000, 'Read metadata for version check'
+    const veillPath = `${MEDIA_PATHS.VEILL}/${fileId}.veill`;
+    const file = await withTimeout(
+      extReadFile(veillPath, 'base64'),
+      3000,
+      'Read local .veill'
     );
-    const parsed = JSON.parse(metadataFile.data as string);
-    storedVersion = parsed.keyVersion;
-  } catch { /* ignore */ }
 
-  // Build version queue: stored version first (if any), then current, then descending
-  const versions: number[] = [];
-  if (storedVersion && storedVersion !== currentVersion) versions.push(storedVersion);
-  for (let v = currentVersion; v >= Math.max(1, currentVersion - MAX_KEY_VERSIONS); v--) {
-    if (!versions.includes(v)) versions.push(v);
+    // extReadFile returns base64 string
+    const base64 = file;
+    const binary = atob(base64);
+    veillData = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      veillData[i] = binary.charCodeAt(i);
+    }
+  } catch {
+    // Local cache miss
   }
 
-  for (const v of versions) {
+  // 2. Fetch from server if not cached locally
+  if (!veillData && isVeillRelayConfigured()) {
     try {
-      return await retrieveDecryptedMediaWithKey(fileId, user1, user2, v);
-    } catch (err: any) {
-      const isCryptoError = err?.name === 'OperationError' || err?.message?.includes('OperationError');
-      if (isCryptoError) {
-        console.log(`🔑 Media decrypt failed with key v${v}, trying next...`);
-        continue;
+      logger.info('media', `📡 .veill not cached locally, fetching from server: ${fileId}`);
+      const veillBase64 = await fetchVeillFromServer(fileId);
+      const binary = atob(veillBase64);
+      veillData = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        veillData[i] = binary.charCodeAt(i);
       }
-      throw err;
+
+      // Cache locally for next time (fire-and-forget)
+      const veillPath = `${MEDIA_PATHS.VEILL}/${fileId}.veill`;
+      let cacheBinary = '';
+      for (let i = 0; i < veillData.length; i += 8192) {
+        cacheBinary += String.fromCharCode.apply(null, Array.from(veillData.subarray(i, i + 8192)));
+      }
+      extWriteFile(veillPath, btoa(cacheBinary), 'base64').catch(() => {});
+    } catch (err: unknown) {
+      throw new Error(`Failed to fetch .veill from server: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  throw new Error('Failed to decrypt media with any available key version');
+
+  if (!veillData) {
+    throw new Error(`.veill file not found: ${fileId}`);
+  }
+
+  // 3. Decrypt
+  const { payload, originalData } = await decryptVeill(veillData, recipientUserId, senderUserId);
+
+  return {
+    data: originalData,
+    mediaType: payload.mediaType,
+    mimeType: payload.mimeType,
+    originalName: payload.originalName,
+    hash: payload.hash,
+    verified: true,
+  };
 }
 
-async function retrieveDecryptedMediaWithKey(
-  fileId: string,
-  user1: string,
-  user2: string,
-  keyVersion: number
-): Promise<{
-  data: Uint8Array
-  mediaType: string
-  fileHash: string
-  verified: boolean
-}> {
+// ─── Display ─────────────────────────────────────────────────────────────────
+
+/**
+ * Convert decrypted binary data to a displayable blob URL.
+ */
+export function createDisplayableMediaUrl(
+  data: Uint8Array,
+  mimeType: string
+): string {
+  const blob = new Blob([toArrayBuffer(data)], { type: mimeType });
+  return URL.createObjectURL(blob);
+}
+
+// ─── Delete ──────────────────────────────────────────────────────────────────
+
+/**
+ * Delete local .veill file and notify server to delete.
+ */
+export async function deleteEncryptedMedia(fileId: string): Promise<void> {
   try {
-    // Get decryption key: E2EE v2 session key, fallback to PBKDF2 conversation key
-    let encryptionKey: CryptoKey = await getSessionKey(user1, user2) || await getConversationKey(user1, user2, keyVersion);
-
-    // Get metadata for first chunk to know total chunks
-    let firstMetadata: ChunkMetadata
-    let cachedServerMetadata: ChunkMetadata[] | null = null  // Shared across chunk loop
-
-    /**
-     * Helper: fetch full metadata array from Server.
-     * Used both for initial fetch and for per-chunk fallback.
-     */
-    const fetchAllMetadata = async (): Promise<ChunkMetadata[] | null> => {
-      if (isChunkRelayConfigured()) {
-        try {
-          const chunksMeta = await fetchMetadataFromServer(fileId);
-          if (Array.isArray(chunksMeta) && chunksMeta.length > 0) return chunksMeta;
-        } catch { /* ignore */ }
-      }
-      return null;
-    };
+    // Delete local
+    const veillPath = `${MEDIA_PATHS.VEILL}/${fileId}.veill`;
+    const metadataPath = `${MEDIA_PATHS.METADATA}/${fileId}.json`;
 
     try {
-      const firstMetadataPath = `${MEDIA_PATHS.METADATA}/${fileId}_chunk_0.json`
-      const metadataFile = await withTimeout(
-        Filesystem.readFile({
-          path: firstMetadataPath,
-          directory: Directory.Documents,
-          encoding: Encoding.UTF8,
-        }),
-        3000,
-        'Read chunk 0 metadata'
-      )
-      firstMetadata = JSON.parse(metadataFile.data as string)
-      // Local FS succeeded — still need cachedServerMetadata for chunks
-      // that aren't cached locally yet (e.g. on retry after partial cache)
-    } catch {
-      // Local metadata missing — fetch from Server/Firestore
-      const allMeta = await fetchAllMetadata();
-      if (allMeta) {
-        firstMetadata = allMeta[0];
-        cachedServerMetadata = allMeta;
-      } else {
-        throw new Error(`Metadata for chunk 0 not found anywhere!`);
-      }
+      await extDeleteFile(veillPath);
+    } catch { /* ignore */ }
+
+    try {
+      await extDeleteFile(metadataPath);
+    } catch { /* ignore */ }
+
+    // Notify server
+    if (isVeillRelayConfigured()) {
+      deleteVeillFromServer(fileId);
     }
 
-    // Ensure cachedServerMetadata is populated even when local FS had chunk 0.
-    // On retry, chunk 0 may be cached locally but chunks 1+ may not be yet.
-    if (!cachedServerMetadata) {
-      const allMeta = await fetchAllMetadata();
-      if (allMeta) cachedServerMetadata = allMeta;
-    }
-
-    const totalChunks = firstMetadata.totalChunks
-    const mediaType = firstMetadata.mediaType
-
-    const decryptedChunks: Uint8Array[] = []
-    let fileVerified = true
-
-    // Retrieve and decrypt each chunk
-    for (let i = 0; i < totalChunks; i++) {
-      const chunkPath = `${MEDIA_PATHS.CHUNKS}/${fileId}_chunk_${i}`
-      const metadataPath = `${MEDIA_PATHS.METADATA}/${fileId}_chunk_${i}.json`
-
-      // 1. Get Metadata (Local or Server/Firestore)
-      let metadata: ChunkMetadata;
-      try {
-        const metadataFile = await withTimeout(
-          Filesystem.readFile({
-            path: metadataPath,
-            directory: Directory.Documents,
-            encoding: Encoding.UTF8,
-          }),
-          3000,
-          `Read chunk ${i} metadata`
-        );
-        metadata = JSON.parse(metadataFile.data as string);
-      } catch (err) {
-        // Metadata missing locally — use cached metadata from Server,
-        // or re-fetch the combined metadata array
-        if (cachedServerMetadata && cachedServerMetadata[i]) {
-          metadata = cachedServerMetadata[i];
-        } else {
-          if (!cachedServerMetadata) {
-            const allMeta = await fetchAllMetadata();
-            if (allMeta) cachedServerMetadata = allMeta;
-          }
-          if (cachedServerMetadata && cachedServerMetadata[i]) {
-            metadata = cachedServerMetadata[i];
-          } else {
-            throw new Error(`Metadata for chunk ${i} not found!`);
-          }
-        }
-      }
-
-      // 2. Read encrypted chunk
-      let chunkData: string;
-      try {
-        const chunkFile = await withTimeout(
-          Filesystem.readFile({
-            path: chunkPath,
-            directory: Directory.Documents,
-            encoding: Encoding.UTF8,
-          }),
-          3000,
-          `Read chunk ${i} data`
-        );
-        chunkData = chunkFile.data as string;
-      } catch (err) {
-        // Local file missing — try Server
-        if (isChunkRelayConfigured()) {
-          console.log(`📡 Chunk ${i} missing locally, fetching from Server...`);
-          try {
-            chunkData = await fetchChunkFromServer(fileId, i);
-          } catch (cloudErr) {
-            throw new Error(`Chunk ${i} not found (Server fetch failed)!`);
-          }
-        } else {
-          throw new Error(`Chunk ${i} not found locally and Server not configured!`);
-        }
-
-        // Cache it locally for next time (fire-and-forget)
-        Filesystem.writeFile({
-          path: chunkPath,
-          data: chunkData,
-          directory: Directory.Documents,
-          recursive: true,
-          encoding: Encoding.UTF8,
-        }).then(() => Filesystem.writeFile({
-          path: metadataPath,
-          data: JSON.stringify(metadata),
-          directory: Directory.Documents,
-          recursive: true,
-          encoding: Encoding.UTF8,
-        })).catch(() => {})
-      }
-
-      // Decode from base64 robustly
-      const binaryChunk = atob(chunkData)
-      const encryptedChunkArray = new Uint8Array(binaryChunk.length)
-      for (let j = 0; j < binaryChunk.length; j++) {
-        encryptedChunkArray[j] = binaryChunk.charCodeAt(j)
-      }
-
-      // Decode IV and salt
-      const binaryIv = atob(metadata.encryption.iv)
-      const iv = new Uint8Array(binaryIv.length)
-      for (let j = 0; j < binaryIv.length; j++) {
-        iv[j] = binaryIv.charCodeAt(j)
-      }
-
-      // Decrypt chunk
-      const decryptedChunk = await window.crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv },
-        encryptionKey,
-        encryptedChunkArray
-      )
-
-      const decryptedChunkArray = new Uint8Array(decryptedChunk)
-
-      // Verify chunk hash
-      const calculatedHash = await generateSHA256Hash(decryptedChunkArray)
-      if (calculatedHash !== metadata.chunkHash) {
-        console.warn(`⚠️ Chunk ${i} hash mismatch! File may be corrupted.`)
-        fileVerified = false
-      }
-
-      decryptedChunks.push(decryptedChunkArray)
-
-      console.log(`✅ Chunk ${i + 1}/${totalChunks} decrypted and verified for ${fileId}`)
-    }
-
-    // Combine all chunks
-    const totalSize = decryptedChunks.reduce((sum, chunk) => sum + chunk.length, 0)
-    const fullData = new Uint8Array(totalSize)
-    let offset = 0
-
-    for (const chunk of decryptedChunks) {
-      fullData.set(chunk, offset)
-      offset += chunk.length
-    }
-
-    // Verify overall file hash
-    const calculatedFileHash = await generateSHA256Hash(fullData)
-
-    return {
-      data: fullData,
-      mediaType,
-      fileHash: calculatedFileHash,
-      verified: fileVerified,
-    }
+    logger.info('media', `✅ Deleted .veill: ${fileId}`);
   } catch (err) {
-    console.error('❌ Failed to retrieve and decrypt media:', err)
-    throw err
+    logger.error('media', '❌ Failed to delete .veill:', err);
   }
 }
 
+// ─── Export ──────────────────────────────────────────────────────────────────
+
 /**
- * Convert decrypted binary data to displayable format (blob URL)
+ * Export a .veill file to the user's device as a downloadable file.
  */
-export async function createDisplayableMediaUrl(
-  decryptedData: Uint8Array,
-  mediaType: 'image' | 'video' | 'audio' | 'document'
-): Promise<string> {
+export async function exportVeillFile(fileId: string): Promise<void> {
   try {
-    // Detect MIME type from magic bytes
-    let mimeType = 'application/octet-stream'
-    if (decryptedData.length >= 4) {
-      const sig = Array.from(decryptedData.slice(0, 12))
-      if (sig[0] === 0xFF && sig[1] === 0xD8 && sig[2] === 0xFF) mimeType = 'image/jpeg'
-      else if (sig[0] === 0x89 && sig[1] === 0x50 && sig[2] === 0x4E && sig[3] === 0x47) mimeType = 'image/png'
-      else if (sig[0] === 0x47 && sig[1] === 0x49 && sig[2] === 0x46) mimeType = 'image/gif'
-      else if (sig[0] === 0x52 && sig[1] === 0x49 && sig[2] === 0x46 && sig[3] === 0x46) mimeType = 'video/webm'
-      else if (sig[4] === 0x66 && sig[5] === 0x74 && sig[6] === 0x79 && sig[7] === 0x70) {
-        if (sig[8] === 0x69 && sig[9] === 0x73) mimeType = 'video/mp4'
-        else if (sig[8] === 0x6F) mimeType = 'video/mp4'
-        else mimeType = 'video/mp4'
-      }
-      else if (sig[0] === 0x1A && sig[1] === 0x45 && sig[2] === 0xDF && sig[3] === 0xA3) mimeType = 'video/webm'
-      else if (sig[0] === 0x4F && sig[1] === 0x67 && sig[2] === 0x67 && sig[3] === 0x53) mimeType = 'audio/ogg'
-      else if (sig[0] === 0x23 && sig[1] === 0x21 && sig[2] === 0x41 && sig[3] === 0x4D) mimeType = 'audio/amr'
-      else {
-        const fallback: Record<string, string> = { image: 'image/jpeg', video: 'video/mp4', audio: 'audio/mp4' }
-        mimeType = fallback[mediaType] || 'application/octet-stream'
-      }
-    } else {
-      const fallback: Record<string, string> = { image: 'image/jpeg', video: 'video/mp4', audio: 'audio/mp4' }
-      mimeType = fallback[mediaType] || 'application/octet-stream'
-    }
+    const veillPath = `${MEDIA_PATHS.VEILL}/${fileId}.veill`;
+    const base64 = await extReadFile(veillPath, 'base64');
 
-    // Create blob from decrypted data
-    const blob = new Blob([toArrayBuffer(decryptedData)], { type: mimeType })
+    const blob = new Blob([base64], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
 
-    // Create object URL for display
-    const displayUrl = URL.createObjectURL(blob)
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${fileId}.veill`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
 
-    return displayUrl
+    logger.info('media', `📥 Exported .veill: ${fileId}`);
   } catch (err) {
-    console.error('❌ Failed to create displayable media URL:', err)
-    throw err
+    logger.error('media', '❌ Failed to export .veill:', err);
+    throw err;
   }
 }
 
-/**
- * Encrypt and store message data with chunks
- * Messages are also stored in chunks for privacy
- */
-export async function saveEncryptedMessage(
-  messageData: {
-    content: string
-    senderId: string
-    recipientId: string
-    timestamp: number
-    attachments?: string[] // File IDs if has media
-  },
-  user1: string,
-  user2: string
-): Promise<{
-  messageId: string
-  chunks: number
-  fileHash: string
-}> {
-  try {
-    // Convert message to binary
-    const messageJson = JSON.stringify(messageData)
-    const encoder = new TextEncoder()
-    const messageBinary = encoder.encode(messageJson)
-    const messageUint8 = new Uint8Array(messageBinary)
+// ─── Backward-compatible aliases ─────────────────────────────────────────────
+// These functions existed in the old chunk-based API and are still referenced
+// by mediaUploadHandler, messageDatabase, and migrationAndUtils.
 
-    // Save as encrypted chunks
-    const result = await saveEncryptedMediaChunks(
-      messageUint8,
-      'message',
-      user1,
-      user2,
-      `msg_${messageData.timestamp}`
-    )
+export { saveEncryptedMedia as saveEncryptedMediaChunks };
+export { retrieveDecryptedMedia as retrieveDecryptedMessage };
+export { saveEncryptedMedia as saveEncryptedMessage };
 
-    return {
-      messageId: result.fileId,
-      chunks: result.totalChunks,
-      fileHash: result.fileHash,
-    }
-  } catch (err) {
-    console.error('❌ Failed to save encrypted message:', err)
-    throw err
-  }
-}
+export { sha256Hex as generateSHA256Hash };
 
 /**
- * Retrieve and decrypt message data
- */
-export async function retrieveDecryptedMessage(
-  messageId: string,
-  user1: string,
-  user2: string
-): Promise<{
-  content: string
-  senderId: string
-  recipientId: string
-  timestamp: number
-  attachments?: string[]
-}> {
-  try {
-    const result = await retrieveDecryptedMedia(messageId, user1, user2)
-
-    if (!result.verified) {
-      throw new Error('Message integrity verification failed')
-    }
-
-    const decoder = new TextDecoder()
-    const messageJson = decoder.decode(result.data)
-    return JSON.parse(messageJson)
-  } catch (err) {
-    console.error('❌ Failed to retrieve decrypted message:', err)
-    throw err
-  }
-}
-
-/**
- * Delete all local chunks and metadata for a media file
- * (Server chunks are cleaned up by the server automatically)
- */
-export async function deleteEncryptedMedia(fileId: string, totalChunks: number): Promise<void> {
-  try {
-    for (let i = 0; i < totalChunks; i++) {
-      const chunkPath = `${MEDIA_PATHS.CHUNKS}/${fileId}_chunk_${i}`
-      const metadataPath = `${MEDIA_PATHS.METADATA}/${fileId}_chunk_${i}.json`
-
-      try {
-        await Filesystem.deleteFile({
-          path: chunkPath,
-          directory: Directory.Documents,
-        })
-      } catch (err) {
-        console.warn(`⚠️ Failed to delete chunk ${i}:`, err)
-      }
-
-      try {
-        await Filesystem.deleteFile({
-          path: metadataPath,
-          directory: Directory.Documents,
-        })
-      } catch (err) {
-        console.warn(`⚠️ Failed to delete metadata ${i}:`, err)
-      }
-    }
-
-    console.log(`✅ Deleted all local chunks for ${fileId}`)
-  } catch (err) {
-    console.error('❌ Failed to delete encrypted media:', err)
-    throw err
-  }
-}
-
-/**
- * List all stored file IDs (for debugging/management)
+ * List all locally stored .veill file IDs.
  */
 export async function listEncryptedMediaFiles(): Promise<string[]> {
   try {
-    const metadataDir = await Filesystem.readdir({
-      path: MEDIA_PATHS.METADATA,
-      directory: Directory.Documents,
-    })
-
-    const fileIds = new Set<string>()
-
-    for (const file of metadataDir.files) {
-      // Extract file ID from filename (e.g., "image_123456_abc_chunk_0.json")
-      const match = file.name.match(/^(.+)_chunk_\d+\.json$/)
-      if (match) {
-        fileIds.add(match[1])
-      }
-    }
-
-    return Array.from(fileIds)
-  } catch (err) {
-    console.error('❌ Failed to list encrypted media files:', err)
-    return []
+    const files = await extReaddir(MEDIA_PATHS.VEILL);
+    return files
+      .filter((f: string) => f.endsWith('.veill'))
+      .map((f: string) => f.replace('.veill', ''));
+  } catch {
+    return [];
   }
 }

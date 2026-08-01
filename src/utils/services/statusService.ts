@@ -20,8 +20,8 @@ import {
   onSnapshot,
 } from 'firebase/firestore';
 import { db } from '../firebase';
-import { normalizeFirestoreTimestamp } from './shared';
 import { validateStatusContent, statusLimiter } from '../validators';
+import logger from '../logger';
 
 export const statusService = {
   /**
@@ -46,7 +46,7 @@ export const statusService = {
       const statusId = `status_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
       const now = serverTimestamp();
 
-      const statusData: any = {
+      const statusData: Record<string, unknown> = {
         statusId,
         uid,
         content: validatedContent,
@@ -62,10 +62,11 @@ export const statusService = {
       }
 
       await setDoc(doc(db, 'users', uid, 'statuses', statusId), statusData);
-      console.log(`✅ Status created: ${statusId}`);
+      logger.info('status', `✅ Status created: ${statusId}`);
       return { success: true, statusId };
-    } catch (error: any) {
-      console.error('❌ Error creating status:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('status', '❌ Error creating status:', message);
       throw error;
     }
   },
@@ -83,8 +84,9 @@ export const statusService = {
       );
       const snapshot = await getDocs(q);
       return snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-    } catch (error: any) {
-      console.error('❌ Error fetching user statuses:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('status', '❌ Error fetching user statuses:', message);
       return [];
     }
   },
@@ -92,7 +94,7 @@ export const statusService = {
   /**
    * Listen to a user's active statuses in real-time.
    */
-  listenToUserStatuses(uid: string, callback: (statuses: any[]) => void) {
+  listenToUserStatuses(uid: string, callback: (statuses: Array<Record<string, unknown>>) => void) {
     const now = Timestamp.now();
     const q = query(
       collection(db, 'users', uid, 'statuses'),
@@ -104,7 +106,7 @@ export const statusService = {
       const statuses = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
       callback(statuses);
     }, (err) => {
-      console.error('❌ Error listening to user statuses:', err);
+      logger.error('status', '❌ Error listening to user statuses:', err);
       callback([]);
     });
   },
@@ -118,8 +120,9 @@ export const statusService = {
       await updateDoc(statusRef, {
         viewedBy: arrayUnion(viewerUid),
       });
-    } catch (error: any) {
-      console.error('❌ Error marking status viewed:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('status', '❌ Error marking status viewed:', message);
     }
   },
 
@@ -129,9 +132,10 @@ export const statusService = {
   async deleteStatus(uid: string, statusId: string) {
     try {
       await deleteDoc(doc(db, 'users', uid, 'statuses', statusId));
-      console.log(`✅ Status deleted: ${statusId}`);
-    } catch (error: any) {
-      console.error('❌ Error deleting status:', error.message);
+      logger.info('status', `✅ Status deleted: ${statusId}`);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('status', '❌ Error deleting status:', message);
     }
   },
 
@@ -151,9 +155,10 @@ export const statusService = {
       const batch = writeBatch(db);
       snapshot.docs.forEach(d => batch.delete(d.ref));
       await batch.commit();
-      console.log(`🧹 Deleted ${snapshot.size} expired statuses for ${uid}`);
-    } catch (error: any) {
-      console.error('❌ Error deleting expired statuses:', error.message);
+      logger.info('status', `🧹 Deleted ${snapshot.size} expired statuses for ${uid}`);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('status', '❌ Error deleting expired statuses:', message);
     }
   },
 };

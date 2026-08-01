@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Shield, Lock, Cpu, Globe } from 'lucide-react';
+import { Lock, Globe } from 'lucide-react';
 
 export default function SplashScreen() {
   const [statusIdx, setStatusIdx] = useState(0);
@@ -17,7 +17,7 @@ export default function SplashScreen() {
       setStatusIdx(prev => (prev + 1) % statuses.length);
     }, 600);
     return () => clearInterval(interval);
-  }, []);
+  }, [statuses.length]);
 
   return (
     <div className="h-full w-full bg-wa-main flex flex-col items-center justify-between py-16 relative overflow-hidden">

@@ -7,29 +7,28 @@
  * Storage: Server maintains onlineUsers Map in memory, persists to PostgreSQL on connect/disconnect
  */
 
+import { doc, onSnapshot, getDoc } from 'firebase/firestore';
+import { db } from '../firebase';
 import { socketService } from '../socketService';
 import logger from '../logger';
 
-/** Online status payload from server */
-interface OnlineStatus {
-  online: boolean;
-  lastSeen?: number;
-  username?: string;
+interface FriendData {
+  id: string;
+  handle: string;
+  [key: string]: unknown;
 }
 
 /**
  * Set user online — Socket.IO auto-registers on connect.
- * This is a no-op if already connected; kept for API compat.
+ * No-op: kept for API compatibility with callers.
  */
 async function setUserOnline(_uid: string, _username: string): Promise<void> {
-  // Socket.IO server tracks online status automatically via connect/disconnect.
-  // This function is kept for API compatibility with Firebase services.
-  // If explicit registration is needed, emit here.
   logger.debug('socketPresenceService', 'setUserOnline — handled by Socket.IO connect');
 }
 
 /**
  * Set user offline — handled by Socket.IO disconnect.
+ * No-op: kept for API compatibility with callers.
  */
 async function setUserOffline(_uid: string): Promise<void> {
   logger.debug('socketPresenceService', 'setUserOffline — handled by Socket.IO disconnect');
@@ -41,9 +40,9 @@ async function setUserOffline(_uid: string): Promise<void> {
  */
 function listenToUserPresence(
   uid: string,
-  callback: (isOnline: boolean, lastSeen: any) => void
+  callback: (isOnline: boolean, lastSeen: number | null) => void
 ): () => void {
-  const unsub = socketService.on('user-status', (data: { userId: string; online: boolean; lastSeen?: number }) => {
+  const unsub = socketService.onEvent<{ userId: string; online: boolean; lastSeen?: number }>('user-status', (data) => {
     if (data.userId === uid) {
       callback(data.online, data.lastSeen || null);
     }
@@ -61,11 +60,11 @@ function listenToUserPresence(
  */
 function listenToFriendsPresence(
   currentUserUid: string,
-  callback: (friendsStatus: Record<string, any>) => void
+  callback: (friendsStatus: Record<string, { online: boolean; lastSeen?: number; username?: string }>) => void
 ): () => void {
-  let friendsStatus: Record<string, any> = {};
+  let friendsStatus: Record<string, { online: boolean; lastSeen?: number; username?: string }> = {};
 
-  const unsub = socketService.on('contacts-presence', (data: { contacts: Record<string, { online: boolean; lastSeen?: number; username?: string }> }) => {
+  const unsub = socketService.onEvent<{ contacts: Record<string, { online: boolean; lastSeen?: number; username?: string }> }>('contacts-presence', (data) => {
     if (data.contacts) {
       friendsStatus = { ...data.contacts };
       callback({ ...friendsStatus });
@@ -81,31 +80,71 @@ function listenToFriendsPresence(
 /**
  * Get online users list — server returns current online set.
  */
-async function getOnlineUsers(): Promise<Record<string, any>> {
+async function getOnlineUsers(): Promise<Record<string, { online: boolean; lastSeen?: number; username?: string }>> {
   try {
-    const response = await socketService.request('get-contacts-status', {}, 5000);
+    const response = await socketService.request('get-contacts-status', {}, 5000) as { contacts?: Record<string, { online: boolean; lastSeen?: number; username?: string }> } | null;
     return response?.contacts || {};
-  } catch (err: any) {
-    logger.error('socketPresenceService', `getOnlineUsers failed: ${err.message}`);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error('socketPresenceService', `getOnlineUsers failed: ${message}`);
     return {};
   }
 }
 
 /**
- * Listen to friends list — still uses Firestore for identity data.
- * Only presence tracking moves to Socket.IO.
+ * Listen to friends list — uses Firestore for identity data.
+ * Real-time listener on friendships/{uid} document.
+ *
+ * Uses Promise.allSettled so one failed friend fetch doesn't block the rest.
  */
-function listenToFriends(uid: string, callback: (friends: any[]) => void) {
-  // Friends list still comes from Firestore (identity layer).
-  // This is a passthrough — import from the original Firebase service.
-  const { presenceService } = require('./presenceService');
-  return presenceService.listenToFriends(uid, callback);
+function listenToFriends(uid: string, callback: (friends: FriendData[]) => void): () => void {
+  const friendshipRef = doc(db, 'friendships', uid);
+
+  const unsubscribe = onSnapshot(
+    friendshipRef,
+    async (snapshot) => {
+      const friends: string[] = snapshot.data()?.friends || [];
+
+      if (friends.length === 0) {
+        callback([]);
+        return;
+      }
+
+      try {
+        const results = await Promise.allSettled(
+          friends.map(async (friendUid: string) => {
+            const friendDoc = await getDoc(doc(db, 'users', friendUid));
+            const data = friendDoc.data();
+            if (!data) return null;
+            return {
+              ...data,
+              id: data.handle || data.username || friendUid,
+              handle: data.handle || data.username || friendUid,
+            } as FriendData;
+          })
+        );
+
+        const friendDocs = results
+          .filter((r): r is PromiseFulfilledResult<FriendData> => r.status === 'fulfilled' && r.value !== null)
+          .map(r => r.value);
+
+        callback(friendDocs);
+      } catch (err: unknown) {
+        logger.error('socketPresenceService', `listenToFriends resolve failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    (err) => {
+      logger.error('socketPresenceService', `listenToFriends snapshot error: ${err.message}`);
+    }
+  );
+
+  return unsubscribe;
 }
 
 /**
  * Send WebRTC signaling via Socket.IO instead of Firebase RTDB.
  */
-async function sendSignaling(fromUid: string, toUid: string, signal: any): Promise<string> {
+async function sendSignaling(fromUid: string, toUid: string, signal: Record<string, unknown>): Promise<string> {
   const signalId = `${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
   socketService.emit('webrtc-signal', {
     fromUid,
@@ -119,8 +158,8 @@ async function sendSignaling(fromUid: string, toUid: string, signal: any): Promi
 /**
  * Listen to incoming WebRTC signaling via Socket.IO.
  */
-function listenToSignaling(uid: string, callback: (signal: any) => void): () => void {
-  const unsub = socketService.on('webrtc-signal', (data: any) => {
+function listenToSignaling(uid: string, callback: (signal: Record<string, unknown>) => void): () => void {
+  const unsub = socketService.onEvent<Record<string, unknown>>('webrtc-signal', (data) => {
     if (data.toUid === uid || !data.toUid) {
       callback(data);
     }

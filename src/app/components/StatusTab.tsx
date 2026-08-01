@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Plus, Camera, X, ChevronLeft, ChevronRight, Trash2, Eye } from 'lucide-react';
-import { useApp } from '../context/AppContext';
+import { useApp, type Contact, type Status, type CurrentUser } from '../context/AppContext';
 import Avatar from './Avatar';
 
 const STATUS_BACKGROUNDS = [
@@ -246,7 +246,7 @@ export default function StatusTab() {
       )}
 
       {/* ── Status Viewer Overlay ── */}
-      {activeStatusViewer && (
+      {activeStatusViewer && currentUser && (
         <StatusViewer
           contactId={activeStatusViewer.contactId}
           initialIndex={activeStatusViewer.statusIndex}
@@ -263,7 +263,7 @@ export default function StatusTab() {
 }
 
 /* ── My Status Thumbnail ── */
-function MyStatusThumb({ status, onDelete }: { status: any; onDelete: () => void }) {
+function MyStatusThumb({ status, onDelete }: { status: Status; onDelete: () => void }) {
   const [showDelete, setShowDelete] = useState(false);
 
   return (
@@ -298,7 +298,7 @@ function MyStatusThumb({ status, onDelete }: { status: any; onDelete: () => void
 function StatusItem({
   contact, statusCount, hasUnviewed, timestamp, onClick,
 }: {
-  contact: any;
+  contact: Contact;
   statusCount: number;
   hasUnviewed: boolean;
   timestamp: string;
@@ -346,9 +346,9 @@ function StatusViewer({
 }: {
   contactId: string;
   initialIndex: number;
-  statusesByContact: Map<string, any[]>;
-  contacts: any[];
-  currentUser: any;
+  statusesByContact: Map<string, Status[]>;
+  contacts: Contact[];
+  currentUser: CurrentUser;
   onClose: () => void;
   onViewStatus: (contactId: string, statusId: string) => void;
   onDeleteStatus: (statusId: string) => void;
@@ -361,6 +361,12 @@ function StatusViewer({
   const progressRef = useRef<HTMLDivElement>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const DURATION = 6000; // 6 seconds per status
+
+  // Clamp index when statuses shrink (e.g., after deletion)
+  useEffect(() => {
+    if (contactStatuses.length === 0) { onClose(); return; }
+    if (index >= contactStatuses.length) setIndex(contactStatuses.length - 1);
+  }, [contactStatuses.length, index, onClose]);
 
   // Mark as viewed when viewing someone else's status
   useEffect(() => {
@@ -447,7 +453,10 @@ function StatusViewer({
         <div className="flex items-center gap-1">
           {isOwn && (
             <button
-              onClick={() => { onDeleteStatus(status.id); }}
+              onClick={() => {
+                onDeleteStatus(status.id);
+                onClose();
+              }}
               className="text-white/60 hover:text-white p-2 rounded-full hover:bg-white/10 transition-colors"
               title="Delete status"
             >

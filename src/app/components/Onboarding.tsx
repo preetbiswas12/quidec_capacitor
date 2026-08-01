@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router';
 import { useApp } from '../context/AppContext';
+import type { CurrentUser } from '../context/AppContext';
 import services from '../../utils/firebaseServices';
 import { motion, AnimatePresence } from 'motion/react';
 import { ChevronRight, ChevronLeft, Mail, Shield, Camera, Check, Copy, AtSign, Loader2, Lock, User as UserIcon } from 'lucide-react';
@@ -16,6 +17,7 @@ export default function Onboarding() {
   const [isLogin, setIsLogin] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
   
   // Form Data
   const [email, setEmail] = useState('');
@@ -31,6 +33,15 @@ export default function Onboarding() {
   const [resendSent, setResendSent] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
+
+  // Cleanup avatar preview URL on unmount
+  useEffect(() => {
+    return () => {
+      if (avatarPreview) {
+        URL.revokeObjectURL(avatarPreview);
+      }
+    };
+  }, [avatarPreview]);
 
   const isValidEmail = (e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 
@@ -62,7 +73,7 @@ export default function Onboarding() {
   // ─── Verification Polling ──────────────────────────────────────────────────
   
   useEffect(() => {
-    let interval: any;
+    let interval: ReturnType<typeof setInterval>;
     if (step === 2 && !verified) {
       interval = setInterval(async () => {
         const user = await authService.reloadUser();
@@ -113,11 +124,13 @@ export default function Onboarding() {
           setError(result?.message || 'Registration failed. Please try again.');
         }
       }
-    } catch (err: any) {
-      if (err.message?.includes('Rate limit exceeded')) {
-        setError(err.message);
-      } else if (err.code) {
-        switch (err.code) {
+    } catch (err: unknown) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      const errorCode = err && typeof err === 'object' && 'code' in err ? (err as { code: string }).code : undefined;
+      if (error.message?.includes('Rate limit exceeded')) {
+        setError(error.message);
+      } else if (errorCode) {
+        switch (errorCode) {
           case 'auth/invalid-credential':
             setError('Incorrect email or password. Please try again or register.');
             break;
@@ -134,10 +147,10 @@ export default function Onboarding() {
             setError('Password is too weak (min 6 characters).');
             break;
           default:
-            setError(err.message || 'Authentication failed. Please check your credentials.');
+            setError(error.message || 'Authentication failed. Please check your credentials.');
         }
       } else {
-        setError(err.message || 'Authentication failed. Please check your credentials.');
+        setError(error.message || 'Authentication failed. Please check your credentials.');
       }
     } finally {
       setLoading(false);
@@ -155,7 +168,7 @@ export default function Onboarding() {
       } else {
         setError('Email not verified yet. Please click the link in your inbox.');
       }
-    } catch (err) {
+    } catch {
       setError('Verification check failed. Please try again.');
     } finally {
       setVerifying(false);
@@ -163,12 +176,13 @@ export default function Onboarding() {
   };
 
   const handleResend = async () => {
-    setResendSent(true);
     try {
       await authService.resendEmailVerification();
+      setResendSent(true);
       setTimeout(() => setResendSent(false), 3000);
-    } catch (err: any) {
-      setError(err.message || 'Failed to resend');
+    } catch (err: unknown) {
+      setResendSent(false);
+      setError(err instanceof Error ? err.message : 'Failed to resend');
     }
   };
 
@@ -181,11 +195,11 @@ export default function Onboarding() {
     setLoading(true);
     try {
       const userId = generatedId;
-      const updates: any = { name: name.trim(), userId, about: 'Available' };
+      const updates: Partial<CurrentUser> & { userId: string } = { name: name.trim(), userId, about: 'Available' };
       if (avatarPreview) updates.avatar = avatarPreview;
       await updateCurrentUser(updates);
       navigate('/app');
-    } catch (err) {
+    } catch {
       setError('Failed to save profile. Please try again.');
     } finally {
       setLoading(false);
@@ -284,6 +298,12 @@ export default function Onboarding() {
           </div>
         )}
 
+        {success && (
+          <div className="w-full bg-green-500/10 text-green-400 px-4 py-3 rounded-xl text-xs text-center border border-green-500/20" role="status" aria-live="polite">
+            {success}
+          </div>
+        )}
+
         <form onSubmit={handleAuthSubmit} className="w-full space-y-4">
           <div className="space-y-3">
             <div className="border-b-2 border-wa-border/50 focus-within:border-wa-accent flex items-center gap-3 py-2 transition-colors">
@@ -343,9 +363,11 @@ export default function Onboarding() {
                   }
                   try {
                     await authService.sendPasswordReset(email);
-                    setError('Password reset link sent to your email!');
-                  } catch (e) {
+                    setSuccess('Password reset link sent to your email!');
+                    setError('');
+                  } catch {
                     setError('Failed to send reset link');
+                    setSuccess('');
                   }
                 }}
                 className="text-xs text-wa-accent font-medium hover:underline"
@@ -560,9 +582,9 @@ export default function Onboarding() {
   ];
 
   return (
-    <div className="h-full w-full bg-wa-main flex flex-col overflow-hidden max-w-md mx-auto shadow-2xl">
+    <div className="h-dvh-safe w-full bg-wa-main flex flex-col overflow-hidden max-w-md mx-auto shadow-2xl">
       {/* Progress bar */}
-      <div className="h-1.5 bg-wa-secondary flex-shrink-0" role="progressbar" aria-valuenow={step} aria-valuemin={0} aria-valuemax={3} aria-label="Onboarding progress">
+      <div className="h-1.5 bg-wa-secondary flex-shrink-0 pt-safe" role="progressbar" aria-valuenow={step} aria-valuemin={0} aria-valuemax={3} aria-label="Onboarding progress">
         <motion.div
           className="h-full bg-wa-accent"
           animate={{ width: `${(step / 3) * 100}%` }}

@@ -15,11 +15,11 @@ import {
   setDoc,
   updateDoc,
   writeBatch,
-  deleteDoc,
   serverTimestamp,
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { getConversationId } from './shared';
+import logger from '../logger';
 
 export const conversationService = {
   /**
@@ -41,8 +41,9 @@ export const conversationService = {
       }));
 
       return conversations;
-    } catch (error: any) {
-      console.error('❌ Error getting user conversations:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('conversation', '❌ Error getting user conversations:', message);
       return [];
     }
   },
@@ -50,7 +51,7 @@ export const conversationService = {
   /**
    * Listen to conversations in real-time
    */
-  listenToUserConversations(uid: string, callback: (conversations: any[]) => void) {
+  listenToUserConversations(uid: string, callback: (conversations: Array<Record<string, unknown>>) => void) {
     const conversationsRef = collection(db, 'conversations');
     const q = query(
       conversationsRef,
@@ -65,7 +66,7 @@ export const conversationService = {
       }));
       callback(conversations);
     }, (error) => {
-      console.error('❌ Error listening to conversations:', error.message);
+      logger.error('conversation', '❌ Error listening to conversations:', error.message);
       callback([]);
     });
 
@@ -83,7 +84,7 @@ export const conversationService = {
       const convRef = doc(db, 'conversations', conversationId);
       const existing = await getDoc(convRef);
       if (existing.exists()) {
-        console.log(`ℹ️ Conversation already exists: ${conversationId}`);
+        logger.info('conversation', `ℹ️ Conversation already exists: ${conversationId}`);
         return conversationId;
       }
       await setDoc(convRef, {
@@ -94,10 +95,11 @@ export const conversationService = {
         lastMessageSender: '',
         type: 'direct',
       });
-      console.log(`✅ Conversation created: ${conversationId}`);
+      logger.info('conversation', `✅ Conversation created: ${conversationId}`);
       return conversationId;
-    } catch (error: any) {
-      console.error('❌ Error creating conversation:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('conversation', '❌ Error creating conversation:', message);
       throw error;
     }
   },
@@ -129,8 +131,9 @@ export const conversationService = {
           createdAt: serverTimestamp(),
         });
       });
-    } catch (error: any) {
-      console.error('❌ Error updating conversation metadata:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('conversation', '❌ Error updating conversation metadata:', message);
     }
   },
 
@@ -156,9 +159,10 @@ export const conversationService = {
       batch.delete(doc(db, 'conversations', conversationId));
 
       await batch.commit();
-      console.log(`✅ Conversation deleted`);
-    } catch (error: any) {
-      console.error('❌ Error deleting conversation:', error.message);
+      logger.info('conversation', `✅ Conversation deleted`);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('conversation', '❌ Error deleting conversation:', message);
     }
   },
 };

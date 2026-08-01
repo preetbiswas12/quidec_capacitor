@@ -8,7 +8,7 @@
 
 import { Preferences } from '@capacitor/preferences';
 import { db } from './firebase';
-import { doc, setDoc, getDoc, updateDoc, serverTimestamp, Timestamp, onSnapshot } from 'firebase/firestore';
+import { doc, setDoc, getDoc, serverTimestamp, Timestamp, onSnapshot } from 'firebase/firestore';
 import logger from './logger';
 
 export interface AppSettings {
@@ -235,7 +235,7 @@ export async function registerLinkedDevice(
       id: deviceId,
       name: deviceName,
       type: deviceType,
-      lastActive: serverTimestamp() as any,
+      lastActive: serverTimestamp() as unknown as Timestamp,
     };
 
     // Add to Firebase

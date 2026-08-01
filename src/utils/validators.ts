@@ -9,6 +9,8 @@
  * - sanitizeHTML(text) - Remove HTML/script tags
  */
 
+import logger from './logger';
+
 /**
  * Validate message content
  * - Not empty
@@ -143,7 +145,7 @@ export function validatePassword(password: string): string {
   const hasNumbers = /[0-9]/.test(password);
 
   if (!hasUppercase || !hasLowercase || !hasNumbers) {
-    console.warn('Password should include uppercase, lowercase, and numbers for better security');
+    logger.warn('validators', 'Password should include uppercase, lowercase, and numbers for better security');
   }
 
   return password;
@@ -235,25 +237,27 @@ export function validateMediaType(
 /**
  * Validate JSON message structure
  */
-export function validateMessageStructure(msg: any): void {
+export function validateMessageStructure(msg: unknown): void {
   if (!msg || typeof msg !== 'object') {
     throw new Error('Invalid message: must be an object');
   }
 
-  if (!msg.content || typeof msg.content !== 'string') {
+  const m = msg as Record<string, unknown>;
+
+  if (!m.content || typeof m.content !== 'string') {
     throw new Error('Invalid message: missing or invalid content field');
   }
 
-  if (!msg.timestamp || typeof msg.timestamp !== 'number') {
+  if (!m.timestamp || typeof m.timestamp !== 'number') {
     throw new Error('Invalid message: missing or invalid timestamp');
   }
 
-  if (msg.messageId && typeof msg.messageId !== 'string') {
+  if (m.messageId && typeof m.messageId !== 'string') {
     throw new Error('Invalid message: invalid messageId format');
   }
 
   // Optional fields type check
-  if (msg.type && typeof msg.type !== 'string') {
+  if (m.type && typeof m.type !== 'string') {
     throw new Error('Invalid message: invalid type field');
   }
 }

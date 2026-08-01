@@ -14,7 +14,8 @@ import {
 } from 'firebase/firestore';
 import { Capacitor } from '@capacitor/core';
 import { encryptUserData } from '../e2ee';
-import { db, getFCMToken, EMBEDDED_VAPID_KEY } from '../firebase';
+import { db, EMBEDDED_VAPID_KEY } from '../firebase';
+import logger from '../logger';
 
 export const notificationService = {
   async requestFCMPermission(uid: string) {
@@ -33,25 +34,26 @@ export const notificationService = {
           notificationsEnabled: true,
         });
 
-        console.log(`✅ FCM token obtained and saved`);
+        logger.info('notification', `✅ FCM token obtained and saved`);
         return token;
       } else {
-        console.log('⚠️ Notification permission denied');
+        logger.info('notification', '⚠️ Notification permission denied');
         return null;
       }
-    } catch (error: any) {
-      console.error('❌ Error requesting FCM permission:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('notification', '❌ Error requesting FCM permission:', message);
       return null;
     }
   },
 
   listenToNotifications(
-    callback: (notification: Record<string, any>) => void
+    callback: (notification: Record<string, unknown>) => void
   ) {
     try {
       const messaging = getMessaging();
       const unsubscribe = onMessage(messaging, (payload) => {
-        console.log('📬 Foreground notification received:', payload);
+        logger.info('notification', '📬 Foreground notification received:', payload);
         callback({
           title: payload.notification?.title,
           body: payload.notification?.body,
@@ -59,8 +61,9 @@ export const notificationService = {
         });
       });
       return unsubscribe;
-    } catch (error: any) {
-      console.error('❌ Error listening to notifications:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('notification', '❌ Error listening to notifications:', message);
       return () => {};
     }
   },
@@ -79,14 +82,19 @@ export const notificationService = {
  * App icon badge utilities using @capawesome/capacitor-badge.
  * Shows the OS-native red circle with number on the app icon.
  */
-let Badge: any = null;
+interface BadgePlugin {
+  setBadge(options: { count: number }): Promise<void>;
+  clear(): Promise<void>;
+}
+
+let Badge: BadgePlugin | null = null;
 
 async function getBadgePlugin() {
   if (Badge) return Badge;
   if (Capacitor.getPlatform() === 'web') return null;
   try {
     const mod = await import('@capawesome/capacitor-badge');
-    Badge = mod.Badge;
+    Badge = mod.Badge as unknown as BadgePlugin;
     return Badge;
   } catch {
     return null;

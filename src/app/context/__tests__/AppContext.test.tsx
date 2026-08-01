@@ -234,8 +234,8 @@ vi.mock('../../../utils/notificationSettingsManager', () => ({
 }));
 
 vi.mock('../../../utils/privacySettingsManager', () => ({
-  getPrivacySettings: vi.fn(async => ({})),
-  getAccountSecuritySettings: vi.fn(async => ({})),
+  getPrivacySettings: vi.fn(_async => ({})),
+  getAccountSecuritySettings: vi.fn(_async => ({})),
 }));
 
 vi.mock('../../../utils/linkedDevicesManager', () => ({

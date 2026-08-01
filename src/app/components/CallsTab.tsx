@@ -1,11 +1,11 @@
-import { useState, useEffect } from 'react';
+import React, { useState, memo } from 'react';
 import { Phone, Video, PhoneCall, PhoneIncoming, PhoneMissed, PhoneOutgoing, ArrowLeft, Search, X, Trash2, PhoneOff } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { motion, AnimatePresence } from 'motion/react';
 import { useApp } from '../context/AppContext';
 import Avatar from './Avatar';
 
-export default function CallsTab() {
+export default memo(function CallsTab() {
   const navigate = useNavigate();
   const {
     calls, contacts, chats, currentUser,
@@ -24,8 +24,8 @@ export default function CallsTab() {
     const contact = getContact(contactId);
     if (!contact) return;
 
-    // Save outgoing call record
-    saveCallRecord(contactId, type, 'outgoing').catch(() => {});
+    // Don't save call record here — it will be saved when the call actually connects/ends
+    // with the correct duration (see useSocketCall cleanup)
 
     // Navigate to the call screen
     navigate(`/call/${type}/${contactId}`);
@@ -36,13 +36,14 @@ export default function CallsTab() {
     if (!activeIncomingCall) return;
     const call = activeIncomingCall;
     clearIncomingCall();
-    saveCallRecord(call.contactId, call.type, 'incoming').catch(() => {});
+    // Don't save call record here — it will be saved when the call actually connects/ends
     navigate(`/call/${call.type}/${call.contactId}?received=true`);
   };
 
   // ─── Reject / dismiss incoming call ───
   const handleRejectCall = () => {
     if (!activeIncomingCall) return;
+    // Save missed call record (this one is immediate since call never connects)
     saveCallRecord(activeIncomingCall.contactId, activeIncomingCall.type, 'missed').catch(() => {});
     clearIncomingCall();
   };
@@ -200,7 +201,7 @@ export default function CallsTab() {
                           transition={{ duration: 0.2 }}
                           className="overflow-hidden bg-wa-secondary/5"
                         >
-                          {contactCalls.map((call, idx) => (
+                          {contactCalls.map((call, _idx) => (
                             <div
                               key={call.id}
                               className="flex items-center gap-3 px-4 py-2.5 pl-16 hover:bg-wa-secondary/10 cursor-pointer transition-colors"
@@ -339,10 +340,10 @@ export default function CallsTab() {
       </AnimatePresence>
     </div>
   );
-}
+});
 
 /* ── Call Direction Icon ── */
-function CallDirectionIcon({ direction, type }: { direction: string; type: string }) {
+function CallDirectionIcon({ direction, type: _type }: { direction: string; type: string }) {
   const color = direction === 'missed' ? '#ef4444' : direction === 'incoming' ? '#4D91FB' : '#4d91fb';
   if (direction === 'incoming') return <PhoneIncoming size={13} style={{ color }} />;
   if (direction === 'outgoing') return <PhoneOutgoing size={13} style={{ color }} />;

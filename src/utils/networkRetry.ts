@@ -38,11 +38,12 @@ export async function withRetry<T>(
   for (let attempt = 0; attempt <= opts.maxRetries; attempt++) {
     try {
       return await fn();
-    } catch (err: any) {
-      lastError = err;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err : new Error(String(err));
 
       // Only retry on transient/recoverable errors
-      const code = err?.code || err?.message || '';
+      const errObj = err instanceof Error ? err : null;
+      const code = errObj && 'code' in errObj ? String((errObj as unknown as Record<string, unknown>).code) : errObj?.message || '';
       const isTransient = isTransientError(code);
 
       if (!isTransient || attempt >= opts.maxRetries) {
@@ -58,7 +59,7 @@ export async function withRetry<T>(
 
       logger.warn(
         'networkRetry',
-        `Attempt ${attempt + 1}/${opts.maxRetries} failed for "${opts.operation}": ${err.message}. Retrying in ${Math.round(delay)}ms`
+        `Attempt ${attempt + 1}/${opts.maxRetries} failed for "${opts.operation}": ${lastError.message}. Retrying in ${Math.round(delay)}ms`
       );
 
       await new Promise((resolve) => setTimeout(resolve, delay));
@@ -93,8 +94,8 @@ function isTransientError(code: string): boolean {
  * Returns an unsubscribe function that handles cleanup.
  */
 export function resilientSnapshot(
-  ref: any,
-  onNext: (snapshot: any) => void,
+  ref: (onNext: (snapshot: unknown) => void, onError: (error: Error) => void) => (() => void),
+  onNext: (snapshot: unknown) => void,
   onError: ((error: Error) => void) | null,
   operationName: string
 ): () => void {
@@ -106,8 +107,8 @@ export function resilientSnapshot(
         if (onError) onError(error);
       }
     );
-  } catch (err: any) {
-    logger.error('networkRetry', `Failed to attach snapshot listener "${operationName}": ${err.message}`);
+  } catch (err: unknown) {
+    logger.error('networkRetry', `Failed to attach snapshot listener "${operationName}": ${err instanceof Error ? err.message : String(err)}`);
     return () => {};
   }
 }

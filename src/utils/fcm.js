@@ -14,9 +14,9 @@
 import { PushNotifications } from '@capacitor/push-notifications';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Capacitor } from '@capacitor/core';
-import { decryptMessage } from './encryption';
+import logger from './logger';
 
-let encryptionKey = null;
+let _encryptionKey = null;
 let notificationsEnabled = true;
 let onMessageCallback = null;  // Set by AppContext to trigger RTDB pipe drain
 
@@ -33,7 +33,7 @@ export function setOnMessageCallback(cb) {
  */
 export function setNotificationsEnabled(enabled) {
   notificationsEnabled = enabled;
-  console.log(`🔔 Notifications ${enabled ? 'enabled' : 'MUTED'}`);
+  logger.info('fcm', `🔔 Notifications ${enabled ? 'enabled' : 'MUTED'}`);
 }
 
 /**
@@ -42,10 +42,10 @@ export function setNotificationsEnabled(enabled) {
  */
 export async function initializePushNotifications(userId, key) {
   if (Capacitor.getPlatform() === 'web') {
-    console.log('🌐 Web platform: push handled by service worker');
+    logger.info('fcm', '🌐 Web platform: push handled by service worker');
     return;
   }
-  encryptionKey = key;
+  _encryptionKey = key;
 
   // Step 1: Request permissions via PushNotifications API
   // On Android 13+ (API 33+), POST_NOTIFICATIONS must be granted before
@@ -56,71 +56,71 @@ export async function initializePushNotifications(userId, key) {
     const info = await Device.getInfo();
     const apiLevel = info.androidSDKVersion || 0;
     if (apiLevel >= 33) {
-      console.log('📱 Android 13+: requesting POST_NOTIFICATIONS via LocalNotifications');
+      logger.info('fcm', '📱 Android 13+: requesting POST_NOTIFICATIONS via LocalNotifications');
       const { LocalNotifications } = await import('@capacitor/local-notifications');
       const existing = await LocalNotifications.checkPermissions();
       if (existing.display !== 'granted') {
         const result = await LocalNotifications.requestPermissions();
-        console.log(`📱 POST_NOTIFICATIONS permission: ${result.display}`);
+        logger.info('fcm', `📱 POST_NOTIFICATIONS permission: ${result.display}`);
       } else {
-        console.log('✅ POST_NOTIFICATIONS already granted');
+        logger.info('fcm', '✅ POST_NOTIFICATIONS already granted');
       }
     } else {
       await PushNotifications.requestPermissions();
-      console.log('✅ Push notification permissions requested');
+      logger.info('fcm', '✅ Push notification permissions requested');
     }
   } catch (err) {
-    console.warn('⚠️ Push notification permission request failed:', err);
+    logger.warn('fcm', '⚠️ Push notification permission request failed:', err);
   }
 
   // Step 2: Register for push (safe — may fail if permissions denied)
   try {
     await PushNotifications.register();
-    console.log('✅ Push notifications register called');
+    logger.info('fcm', '✅ Push notifications register called');
   } catch (err) {
-    console.warn('⚠️ Push notification register failed:', err);
+    logger.warn('fcm', '⚠️ Push notification register failed:', err);
   }
 
   // Step 3: Listen for registration token
   try {
     PushNotifications.addListener('registration', (token) => {
-      console.log('✅ FCM Registration token:', token.value);
+      logger.info('fcm', '✅ FCM Registration token:', token.value);
       sendTokenToBackend(userId, token.value);
     });
   } catch (err) {
-    console.warn('⚠️ Failed to add registration listener:', err);
+    logger.warn('fcm', '⚠️ Failed to add registration listener:', err);
   }
 
   // Step 4: Listen for registration errors
   try {
     PushNotifications.addListener('registrationError', (error) => {
-      console.error('❌ FCM Registration error:', error.error);
+      logger.error('fcm', '❌ FCM Registration error:', error.error);
     });
   } catch (err) {
-    console.warn('⚠️ Failed to add registration error listener:', err);
+    logger.warn('fcm', '⚠️ Failed to add registration error listener:', err);
   }
 
   // Step 5: Listen for foreground notifications
   try {
     PushNotifications.addListener('pushNotificationReceived', (notification) => {
-      console.log('📬 Notification received in foreground:', notification);
+      logger.info('fcm', '📬 Notification received in foreground:', notification);
       handleIncomingNotification(notification);
     });
   } catch (err) {
-    console.warn('⚠️ Failed to add foreground notification listener:', err);
+    logger.warn('fcm', '⚠️ Failed to add foreground notification listener:', err);
   }
 
   // Step 6: Listen for notification tap actions
   try {
     PushNotifications.addListener('pushNotificationActionPerformed', (notification) => {
-      console.log('🔔 Notification tapped:', notification);
+      logger.info('fcm', '🔔 Notification tapped:', notification);
       handleNotificationAction(notification);
     });
   } catch (err) {
-    console.warn('⚠️ Failed to add notification action listener:', err);
+    logger.warn('fcm', '⚠️ Failed to add notification action listener:', err);
   }
 
-  console.log('✅ Push notifications initialization complete');
+  logger.info('fcm', '✅ Push notifications initialization complete');
 }
 
 /**
@@ -143,9 +143,9 @@ async function sendTokenToBackend(userId, fcmToken) {
       }
     } catch { /* vault key not ready yet — keep plaintext fcmToken */ }
     await setDoc(doc(db, 'users', userId), fields, { merge: true });
-    console.log('✅ FCM token saved to Firestore');
+    logger.info('fcm', '✅ FCM token saved to Firestore');
   } catch (err) {
-    console.error('❌ Error saving FCM token:', err);
+    logger.error('fcm', '❌ Error saving FCM token:', err);
   }
 }
 
@@ -155,7 +155,7 @@ async function sendTokenToBackend(userId, fcmToken) {
  */
 async function handleIncomingNotification(notification) {
   if (!notificationsEnabled) {
-    console.log('🔇 Notification suppressed (Mute is ON)');
+    logger.info('fcm', '🔇 Notification suppressed (Mute is ON)');
     return;
   }
 
@@ -191,7 +191,7 @@ async function handleIncomingNotification(notification) {
 
   // Increment app icon badge
   try {
-    const { setAppBadge } = await import('./services/notificationService');
+    const { setAppBadge: _setAppBadge } = await import('./services/notificationService');
     // Badge is managed by AppContext via setAppBadge on chats state change.
     // Here we just ensure it's set for native foreground scenarios.
     const { Badge } = await import('@capawesome/capacitor-badge');
@@ -238,7 +238,7 @@ export async function showLocalNotification(title, body, notificationId = null) 
       }],
     });
   } catch (err) {
-    console.error('❌ Failed to show notification:', err);
+    logger.error('fcm', '❌ Failed to show notification:', err);
   }
 }
 
@@ -255,8 +255,8 @@ export async function setupNotificationActions() {
         { id: 'reject', title: 'Reject', foreground: false },
       ],
     });
-    console.log('✅ Notification actions configured');
+    logger.info('fcm', '✅ Notification actions configured');
   } catch (err) {
-    console.error('❌ Failed to setup notification actions:', err);
+    logger.error('fcm', '❌ Failed to setup notification actions:', err);
   }
 }

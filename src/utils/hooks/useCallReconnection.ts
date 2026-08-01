@@ -61,7 +61,7 @@ export function useCallReconnection(options: UseCallReconnectionOptions = {}) {
         setState(prev => ({ ...prev, status: 'reconnected' }));
         logger.info('CallReconnection', 'Reconnected successfully');
       }
-    } catch (err) {
+    } catch {
       if (abortRef.current) return;
 
       if (attemptNum >= maxAttempts) {

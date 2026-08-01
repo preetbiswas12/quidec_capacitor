@@ -3,7 +3,12 @@
  * ────────────────────────
  * Replaces Firebase RTDB typing indicators with Socket.IO.
  *
- * Events: `typing-start`, `typing-stop`, `typing-users`
+ * Client emits: `typing-start`, `typing-stop` with `{ to: string }`
+ * Server relays: `typing-start`, `typing-stop` with `{ from: string, username: string }`
+ *
+ * Group typing:
+ * Client emits: `typing-group-start`, `typing-group-stop` with `{ groupId: string }`
+ * Server relays: `typing-group-start`, `typing-group-stop` with `{ from, username, groupId }`
  */
 
 import { socketService } from '../socketService';
@@ -21,9 +26,9 @@ async function setTyping(
 
   try {
     if (isTyping) {
-      socketService.emit('typing-start', { from: fromUid, to: toUid });
+      socketService.emit('typing-start', { to: toUid });
     } else {
-      socketService.emit('typing-stop', { from: fromUid, to: toUid });
+      socketService.emit('typing-stop', { to: toUid });
     }
   } catch (err) {
     logger.warn('socketTypingService', `Failed to send typing indicator: ${err}`);
@@ -35,16 +40,16 @@ async function setTyping(
  */
 async function setGroupTyping(
   groupId: string,
-  fromUid: string,
+  _fromUid: string,
   isTyping: boolean
 ): Promise<void> {
   if (!navigator.onLine) return;
 
   try {
     if (isTyping) {
-      socketService.emit('typing-start', { from: fromUid, groupId });
+      socketService.emit('typing-group-start', { groupId });
     } else {
-      socketService.emit('typing-stop', { from: fromUid, groupId });
+      socketService.emit('typing-group-stop', { groupId });
     }
   } catch (err) {
     logger.warn('socketTypingService', `Failed to send group typing indicator: ${err}`);
@@ -53,37 +58,56 @@ async function setGroupTyping(
 
 /**
  * Listen to typing indicators for a 1:1 conversation.
+ * Server relays: `typing-start` / `typing-stop` with `{ from: string, username: string }`
  */
 function listenToTyping(
-  fromUid: string,
+  _fromUid: string,
   toUid: string,
   callback: (typingUsers: string[]) => void
 ): () => void {
-  const unsub = socketService.on('typing-users', (data: { conversationId: string; users: string[] }) => {
-    const convId = [fromUid, toUid].sort().join('_');
-    if (data.conversationId === convId) {
-      callback(data.users.filter(u => u !== fromUid));
-    }
+  const startUnsub = socketService.onEvent<{ from: string; username: string }>('typing-start', (data) => {
+    callback([data.from]);
   });
 
-  return unsub;
+  const stopUnsub = socketService.onEvent<{ from: string }>('typing-stop', (_data) => {
+    callback([]);
+  });
+
+  return () => {
+    startUnsub();
+    stopUnsub();
+  };
 }
 
 /**
  * Listen to typing indicators for a group conversation.
+ * Server relays: `typing-group-start` / `typing-group-stop` with `{ from, username, groupId }`
  */
 function listenToGroupTyping(
   groupId: string,
-  currentUid: string,
+  _currentUid: string,
   callback: (typingUsers: string[]) => void
 ): () => void {
-  const unsub = socketService.on('typing-users', (data: { conversationId: string; users: string[] }) => {
-    if (data.conversationId === groupId) {
-      callback(data.users.filter(u => u !== currentUid));
+  const activeUsers = new Set<string>();
+
+  const startUnsub = socketService.onEvent<{ from: string; groupId: string }>('typing-group-start', (data) => {
+    if (data.groupId === groupId) {
+      activeUsers.add(data.from);
+      callback(Array.from(activeUsers));
     }
   });
 
-  return unsub;
+  const stopUnsub = socketService.onEvent<{ from: string; groupId: string }>('typing-group-stop', (data) => {
+    if (data.groupId === groupId) {
+      activeUsers.delete(data.from);
+      callback(Array.from(activeUsers));
+    }
+  });
+
+  return () => {
+    startUnsub();
+    stopUnsub();
+  };
 }
 
 // Aliases for backward compatibility

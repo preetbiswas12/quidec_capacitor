@@ -4,12 +4,12 @@
  * Handles conversion to/from display formats
  */
 
+import logger from './logger'
 import {
-  saveEncryptedMediaChunks,
+  saveEncryptedMedia,
   retrieveDecryptedMedia,
   createDisplayableMediaUrl,
-  deleteEncryptedMedia,
-  generateSHA256Hash,
+  deleteEncryptedMedia
 } from './encryptedChunkedMedia'
 
 export interface MediaUploadProgress {
@@ -58,28 +58,30 @@ export async function uploadMediaWithProgress(
 
     const arrayBuffer = await file.arrayBuffer()
     const fileData = new Uint8Array(arrayBuffer)
+    const mimeType = file.type || 'application/octet-stream'
 
-    const chunkResult = await saveEncryptedMediaChunks(
+    const result = await saveEncryptedMedia(
       fileData,
       mediaType,
+      mimeType,
+      file.name,
       user1,
       user2,
-      file.name,
-      onProgress ? (chunkIndex, totalChunks) => {
-        const percent = Math.round((chunkIndex / totalChunks) * 70) + 25;
+      onProgress ? (stage: string, percent?: number) => {
+        const adjustedPercent = Math.round(((percent ?? 0) / 100) * 70) + 25;
         onProgress({
           fileId,
           totalSize: fileSize,
-          processedSize: Math.round((chunkIndex / totalChunks) * fileSize),
-          percentComplete: Math.min(percent, 95),
-          stage: 'chunking',
+          processedSize: Math.round(((percent ?? 0) / 100) * fileSize),
+          percentComplete: Math.min(adjustedPercent, 95),
+          stage: stage as MediaUploadProgress['stage'],
         });
       } : undefined
     )
 
     if (onProgress) {
       onProgress({
-        fileId: chunkResult.fileId,
+        fileId: result.fileId,
         totalSize: fileSize,
         processedSize: fileSize,
         percentComplete: 100,
@@ -88,16 +90,16 @@ export async function uploadMediaWithProgress(
     }
 
     return {
-      fileId: chunkResult.fileId,
+      fileId: result.fileId,
       mediaType,
-      totalChunks: chunkResult.totalChunks,
+      totalChunks: 1, // .veill is a single file, not chunks
       originalName: file.name,
-      fileHash: chunkResult.fileHash,
+      fileHash: result.hash,
       uploadedAt: Date.now(),
       fileSize,
     }
   } catch (err) {
-    console.error('❌ Media upload failed:', err)
+    logger.error('media-upload', '❌ Media upload failed:', err)
     throw err
   }
 }
@@ -117,7 +119,7 @@ export async function loadMediaForDisplay(
   mediaType: string
 }> {
   try {
-    console.log(`📥 Loading media ${fileId} for display...`)
+    logger.info('media-upload', `📥 Loading media ${fileId} for display...`)
 
     // Retrieve and decrypt
     const result = await retrieveDecryptedMedia(fileId, user1, user2)
@@ -125,7 +127,7 @@ export async function loadMediaForDisplay(
     // Create displayable URL
     const displayUrl = await createDisplayableMediaUrl(result.data, mediaType)
 
-    console.log(`✅ Media loaded successfully. Integrity verified: ${result.verified}`)
+    logger.info('media-upload', `✅ Media loaded successfully. Integrity verified: ${result.verified}`)
 
     return {
       displayUrl,
@@ -133,7 +135,7 @@ export async function loadMediaForDisplay(
       mediaType: result.mediaType,
     }
   } catch (err) {
-    console.error('❌ Failed to load media for display:', err)
+    logger.error('media-upload', '❌ Failed to load media for display:', err)
     throw err
   }
 }
@@ -161,7 +163,7 @@ export async function batchLoadMediaForDisplay(
         verified: result.verified,
       })
     } catch (err) {
-      console.error(`❌ Failed to load ${fileId}:`, err)
+      logger.error('media-upload', `❌ Failed to load ${fileId}:`, err)
       results.set(fileId, {
         displayUrl: '',
         verified: false,
@@ -238,7 +240,7 @@ export async function loadMediaWithCache(
   // Check cache first
   const cached = mediaCache.get(fileId)
   if (cached) {
-    console.log(`✅ Media loaded from cache: ${fileId}`)
+    logger.info('media-upload', `✅ Media loaded from cache: ${fileId}`)
     return cached
   }
 
@@ -254,17 +256,17 @@ export async function loadMediaWithCache(
 /**
  * Delete media and clear from cache
  */
-export async function deleteMediaFile(fileId: string, totalChunks: number): Promise<void> {
+export async function deleteMediaFile(fileId: string, _totalChunks: number): Promise<void> {
   try {
     // Clear from cache (revokes blob URL and removes entry)
     mediaCache.delete(fileId)
 
     // Delete from storage
-    await deleteEncryptedMedia(fileId, totalChunks)
+    await deleteEncryptedMedia(fileId)
 
-    console.log(`✅ Media deleted: ${fileId}`)
+    logger.info('media-upload', `✅ Media deleted: ${fileId}`)
   } catch (err) {
-    console.error('❌ Failed to delete media:', err)
+    logger.error('media-upload', '❌ Failed to delete media:', err)
     throw err
   }
 }
@@ -278,7 +280,7 @@ export async function exportMediaAsFile(
   mediaType: 'image' | 'video' | 'audio' | 'document',
   user1: string,
   user2: string,
-  fileName: string
+  _fileName: string
 ): Promise<Blob> {
   try {
     const result = await retrieveDecryptedMedia(fileId, user1, user2)
@@ -320,7 +322,7 @@ export async function exportMediaAsFile(
 
     return new Blob([new Uint8Array(result.data)], { type: mimeType })
   } catch (err) {
-    console.error('❌ Failed to export media:', err)
+    logger.error('media-upload', '❌ Failed to export media:', err)
     throw err
   }
 }
@@ -343,12 +345,12 @@ export async function verifyMediaIntegrity(
 
     return {
       verified: result.verified,
-      fileHash: result.fileHash,
+      fileHash: result.hash,
       chunksVerified: result.verified ? (await getChunkCount(fileId)) : 0,
       totalChunks: await getChunkCount(fileId),
     }
   } catch (err) {
-    console.error('❌ Failed to verify media integrity:', err)
+    logger.error('media-upload', '❌ Failed to verify media integrity:', err)
     throw err
   }
 }
@@ -358,18 +360,15 @@ export async function verifyMediaIntegrity(
  */
 async function getChunkCount(fileId: string): Promise<number> {
   try {
-    const { Filesystem, Directory, Encoding } = await import('@capacitor/filesystem')
-    const metadataDir = await Filesystem.readdir({
-      path: 'media/metadata',
-      directory: Directory.Documents,
-    })
+    const { readdir } = await import('./externalStorage')
+    const files = await readdir('media/metadata')
 
-    const matchingChunks = metadataDir.files.filter((f) =>
-      f.name.startsWith(`${fileId}_chunk_`)
+    const matchingChunks = files.filter((f: string) =>
+      f.startsWith(`${fileId}_chunk_`)
     ).length
 
     return matchingChunks
-  } catch (err) {
+  } catch {
     return 0
   }
 }

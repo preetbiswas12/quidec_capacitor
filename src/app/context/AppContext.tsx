@@ -2,30 +2,31 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { useNavigate, useLocation } from 'react-router';
 import { App as CapacitorApp } from '@capacitor/app';
 import { toast } from 'sonner';
-import services, { sanitizePathComponent } from '../../utils/firebaseServices';
+import services from '../../utils/firebaseServices';
 const { messageService, authService, presenceService, friendRequestService, typingService, userService, groupService, statusService, callService, conversationService } = services;
 import { ensureServerAuth, clearServerToken } from '../../utils/services/serverAuthService';
+import logger from '../../utils/logger';
 import { socketMessageService } from '../../utils/services/socketMessageService';
 import { useSocketConnection } from '../../utils/hooks/useSocketConnection';
 import { getCustomUsernameByFirebaseUid } from '../../utils/services/shared';
 import { getDoc, doc, query, collection, where, getDocs, updateDoc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, auth } from '../../utils/firebase';
 import { initializePushNotifications, setOnMessageCallback } from '../../utils/fcm';
-import { loadMessages as loadLocalMessages, loadAllChats, listLocalChatIds, clearKeyCache, updateMessageReactions, updateMessageStar, updateMessageContent, getStarredMessages, searchAllMessages as searchLocalMessages, migrateOldEncryptionData, appendMessage as appendLocalMessage } from '../../utils/sqliteMessageStore';
-import type { SearchResult as LocalSearchResult } from '../../utils/sqliteMessageStore';
-import { getEncryptionKey, getKeyVersion, checkAndRotateKey, decryptMessageV2, getConversationKey } from '../../utils/encryption';
-import { ensureKeyPair, encryptUserData, decryptUserData } from '../../utils/e2ee';
+import { loadAllChats, listLocalChatIds, clearKeyCache, updateMessageReactions, updateMessageStar, updateMessageContent, getStarredMessages, searchAllMessages as searchLocalMessages, migrateOldEncryptionData, appendMessage as appendLocalMessage, type StoredMessage } from '../../utils/sqliteMessageStore';
+
+import { getEncryptionKey, getKeyVersion, decryptMessageV2 } from '../../utils/encryption';
+import { encryptUserData, decryptUserData } from '../../utils/e2ee';
 import { sendMessageWhenAvailable, startAutoFlushOnReconnect, queueReadReceipt, flushMessageQueue } from '../../utils/offlineMessageSender';
 import { uploadMediaWithProgress, loadMediaWithCache } from '../../utils/mediaUploadHandler';
 import { permissionManager } from '../../utils/permissionManager';
 import { setAppBadge } from '../../utils/services/notificationService';
 import { initializeProductionCollections } from '../../scripts/initCollections';
+import { socketService } from '../../utils/socketService';
 import { 
   initSettingsPersistence, 
   saveSettingsToNative, 
   syncSettingsToFirebase,
-  listenToSettingsChanges,
-  getOrCreateDeviceId 
+  listenToSettingsChanges
 } from '../../utils/settingsPersistence';
 import { 
   initializeNotificationChannels,
@@ -80,6 +81,8 @@ export interface Message {
   keyVersion?: number;
   hmac?: string;
   totalChunks?: number;
+  fileName?: string;
+  fileSize?: string | number;
 }
 
 export interface Chat {
@@ -117,6 +120,7 @@ export interface Status {
   contactId: string;
   content: string;
   type: 'text' | 'image';
+  imageUrl?: string;
   backgroundColor?: string;
   timestamp: string;
   viewed: boolean;
@@ -152,7 +156,49 @@ export interface AppSettings {
   theme: 'dark' | 'light' | 'system';
   notificationTone: string;
   vibrationType: string;
-  lastSyncedAt?: any;
+  lastSyncedAt?: { toMillis?: () => number; getTime?: () => number } | string | number | null;
+}
+
+interface GroupData {
+  groupId: string;
+  name: string;
+  description?: string;
+  avatar?: string;
+  members?: string[];
+  admins?: string[];
+  inviteCode?: string;
+  lastMessage?: string;
+  lastMessageTime?: { seconds: number } | string | null;
+  lastMessageSender?: string;
+}
+
+interface RawContact {
+  displayName?: string;
+  name?: string;
+  username?: string;
+  handle?: string;
+  id?: string;
+  avatar?: string;
+  photoURL?: string;
+  isOnline?: boolean;
+  online?: boolean;
+  lastSeen?: string | { toDate?: () => Date; seconds?: number } | Date | null;
+  about?: string;
+}
+
+/** Shape of documents returned by groupService.listenToGroupMessages */
+interface FirestoreGroupMessage {
+  id: string;
+  senderId?: string;
+  fromUid?: string;
+  content?: string;
+  messageType?: string;
+  timestamp?: { seconds: number; nanoseconds: number } | { toDate?: () => Date } | null;
+  mediaUrl?: string;
+  replyToId?: string;
+  replyToContent?: string;
+  replyToSender?: string;
+  [key: string]: unknown;
 }
 
 interface AppContextType {
@@ -217,7 +263,7 @@ interface AppContextType {
   typingContacts: Record<string, boolean>;
 
   // Groups
-  groups: any[];
+  groups: GroupData[];
 
   createGroup: (name: string, description: string, memberIds: string[]) => Promise<string>;
   sendGroupMessage: (groupId: string, content: string, type?: Message['type'], extra?: Partial<Message>) => Promise<void>;
@@ -254,6 +300,10 @@ interface AppContextType {
   replyTo: Message | null;
   setReplyTo: (msg: Message | null) => void;
 
+  // Muted Chats
+  mutedChats: string[];
+  toggleMuteChat: (chatId: string) => void;
+
   // Settings
   settings: AppSettings;
   updateSettings: (updates: Partial<AppSettings>) => void;
@@ -269,6 +319,9 @@ interface AppContextType {
   setDisappearingTimer: (chatId: string, ttlSeconds: number) => void;
   getDisappearingRemaining: (chatId: string) => number;
   isDisappearingActive: (chatId: string) => boolean;
+
+  // Pull-to-refresh
+  refreshChats: () => Promise<void>;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -308,32 +361,37 @@ function getAvatarColor(userId: string): string {
   return colors[hash % colors.length];
 }
 
-function normalizeFirestoreTimestamp(value: any): string {
+function normalizeFirestoreTimestamp(value: unknown): string {
   if (!value) return new Date().toISOString();
   if (typeof value === 'string') return value;
-  if (typeof value.toDate === 'function') return value.toDate().toISOString();
-  if (typeof value.seconds === 'number') return new Date(value.seconds * 1000).toISOString();
   if (value instanceof Date) return value.toISOString();
-  return new Date(value).toISOString();
+  if (typeof value === 'number') return new Date(value).toISOString();
+  if (typeof value === 'object' && 'toDate' in value && typeof (value as { toDate?: unknown }).toDate === 'function') {
+    return (value as { toDate: () => Date }).toDate().toISOString();
+  }
+  if (typeof value === 'object' && 'seconds' in value && typeof (value as { seconds?: unknown }).seconds === 'number') {
+    return new Date((value as { seconds: number }).seconds * 1000).toISOString();
+  }
+  return new Date().toISOString();
 }
 
-function mapFirestoreMessage(raw: any, chatId: string): Message {
-  const messageType = raw.messageType || (raw.mediaUrl ? 'image' : 'text');
+function mapFirestoreMessage(raw: Record<string, unknown>, chatId: string): Message {
+  const messageType = (raw.messageType || (raw.mediaUrl ? 'image' : 'text')) as Message['type'];
 
   return {
-    id: raw.messageId || raw.id || `${chatId}-${Date.now()}`,
+    id: (raw.messageId || raw.id || `${chatId}-${Date.now()}`) as string,
     chatId,
-    content: raw.content || '',
+    content: (raw.content || '') as string,
     type: messageType,
-    senderId: raw.fromUid || raw.senderId || '',
+    senderId: (raw.fromUid || raw.senderId || '') as string,
     timestamp: normalizeFirestoreTimestamp(raw.timestamp),
-    status: raw.status || 'sent',
-    imageUrl: raw.mediaUrl || undefined,
-    replyToId: raw.replyToId || undefined,
-    replyToContent: raw.replyToContent || undefined,
-    replyToSender: raw.replyToSender || undefined,
-    expiresAt: raw.expiresAt?.toMillis?.() || raw.expiresAt || undefined,
-    totalChunks: raw.totalChunks || undefined,
+    status: (raw.status || 'sent') as Message['status'],
+    imageUrl: raw.mediaUrl as string | undefined,
+    replyToId: raw.replyToId as string | undefined,
+    replyToContent: raw.replyToContent as string | undefined,
+    replyToSender: raw.replyToSender as string | undefined,
+    expiresAt: typeof raw.expiresAt === 'number' ? raw.expiresAt : undefined,
+    totalChunks: raw.totalChunks as number | undefined,
   };
 }
 
@@ -341,7 +399,7 @@ function mapFirestoreMessage(raw: any, chatId: string): Message {
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
-  const location = useLocation();
+  const _location = useLocation();
   const [isOnboarded, setIsOnboarded] = useState(false);
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [currentUserAvatarUrl, setCurrentUserAvatarUrl] = useState<string | null>(null);
@@ -382,7 +440,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [statuses, setStatuses] = useState<Status[]>([]);
 
   // Group Data
-  const [groups, setGroups] = useState<any[]>([]);
+  const [groups, setGroups] = useState<GroupData[]>([]);
 
 
   // Chat Requests
@@ -413,6 +471,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [chatFilter, setChatFilter] = useState<'all' | 'unread' | 'groups'>('all');
   const [contactInfoOpen, setContactInfoOpen] = useState(false);
+  const [mutedChats, setMutedChats] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem('veill_muted_chats') || '[]'); } catch { return []; }
+  });
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [typingContacts, setTypingContacts] = useState<Record<string, boolean>>({});
   const [settings, setSettings] = useState<AppSettings>(() => {
@@ -460,12 +521,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const handleOnline = () => {
       setIsOffline(false);
       setIsReconnecting(true);
-      console.log('🌐 Network: online');
+      logger.info('app','🌐 Network: online');
     };
     const handleOffline = () => {
       setIsOffline(true);
       setIsReconnecting(false);
-      console.log('📴 Network: offline');
+      logger.info('app','📴 Network: offline');
     };
 
     const handleFlushResult = (e: Event) => {
@@ -517,8 +578,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setSettings(prev => {
         // Only update if remote is actually newer to avoid loops
         // lastSyncedAt may be Firestore Timestamp (.toMillis) or plain Date (.getTime)
-        const remoteTime = remoteSettings.lastSyncedAt?.toMillis?.() ?? (remoteSettings.lastSyncedAt as any)?.getTime?.() ?? 0;
-        const localTime = prev.lastSyncedAt?.toMillis?.() ?? (prev.lastSyncedAt as any)?.getTime?.() ?? 0;
+        const remoteTime = (() => {
+          const v = remoteSettings.lastSyncedAt;
+          if (v && typeof v === 'object' && 'toMillis' in v && typeof (v as { toMillis?: unknown }).toMillis === 'function') return (v as { toMillis: () => number }).toMillis();
+          if (v && typeof v === 'object' && 'getTime' in v && typeof (v as { getTime?: unknown }).getTime === 'function') return (v as { getTime: () => number }).getTime();
+          return 0;
+        })();
+        const localTime = (() => {
+          const v = prev.lastSyncedAt;
+          if (v && typeof v === 'object' && 'toMillis' in v && typeof (v as { toMillis?: unknown }).toMillis === 'function') return (v as { toMillis: () => number }).toMillis();
+          if (v && typeof v === 'object' && 'getTime' in v && typeof (v as { getTime?: unknown }).getTime === 'function') return (v as { getTime: () => number }).getTime();
+          return 0;
+        })();
         if (remoteTime > localTime) {
           return { ...prev, ...remoteSettings };
         }
@@ -569,7 +640,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       currentUser.userId,
       otherUserId,
       (rawMessages) => {
-        const mappedMessages = rawMessages.map((raw) => mapFirestoreMessage(raw, chatId));
+        const mappedMessages = rawMessages.map((raw) => mapFirestoreMessage(raw as unknown as Record<string, unknown>, chatId));
 
         setMessages((prev) => {
           if (rawMessages.length === 0 && prev[chatId] && prev[chatId].length > 0) {
@@ -602,21 +673,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     );
 
     chatMessageListenersRef.current[chatId] = unsub;
-  }, [currentUser]);
+  }, [currentUser, sortChatsByTime]);
 
   // ─── Auth Methods ─────────────────────────────────────────────────────────
 
-  const login = useCallback(async (email: string, password: string): Promise<any> => {
+  const login = useCallback(async (email: string, password: string): Promise<{ success: boolean; emailVerified?: boolean; message?: string; user?: Record<string, unknown>; username?: string }> => {
     setIsAuthenticating(true);
     loginInProgress.current = true;
     try {
       const result = await authService.loginUser(email, password);
 
       if (!result.success) {
-        console.error('Login failed:', result.message);
+        logger.error('app','Login failed:', result.message);
         setIsAuthenticating(false);
         loginInProgress.current = false;
-        return result;
+        return { success: false, message: result.message ?? undefined, emailVerified: result.emailVerified ?? undefined };
       }
 
       // Resolve the custom handle (Quidec ID) by querying Firestore via auth UID.
@@ -639,13 +710,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
             profileAvatar = data.photoURL || profileAvatar;
             profileAbout = data.about || '';
             customId = userDoc.id || data.username || customId;
-            console.log('✅ Login profile resolved via uid:', { name: profileName, customId, docId: userDoc.id });
+            logger.info('app','✅ Login profile resolved via uid:', { name: profileName, customId, docId: userDoc.id });
           } else {
-            console.warn('⚠️ Login: no Firestore doc found by uid, using fallback');
+            logger.warn('app','⚠️ Login: no Firestore doc found by uid, using fallback');
           }
         }
       } catch (profileErr) {
-        console.warn('⚠️ Could not fetch profile during login:', profileErr);
+        logger.warn('app','⚠️ Could not fetch profile during login:', profileErr);
       }
       const user: CurrentUser = {
         name: profileName,
@@ -662,11 +733,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       // Initialize production collections
       if (result.emailVerified) {
-        initializeProductionCollections().catch(err => console.warn('⚠️ Collection init skipped:', err));
+        initializeProductionCollections().catch(err => logger.warn('app','⚠️ Collection init skipped:', err));
 
         // Initialize E2EE key pair (ECDH + HKDF + Ratchet)
         import('../../utils/e2ee').then(({ ensureKeyPair }) => {
-          ensureKeyPair(customId).catch(err => console.warn('⚠️ E2EE key pair init skipped:', err));
+          ensureKeyPair(customId).catch(err => logger.warn('app','⚠️ E2EE key pair init skipped:', err));
         });
       }
 
@@ -678,15 +749,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const uid = user.userId;
         // We load lazily per-chat as chats are opened (see loadChatMessages below)
         // But pre-load is triggered in the WebSocket open handler after friends-list arrives
-        console.log('📦 Local message store ready for user', uid);
+        logger.info('app','📦 Local message store ready for user', uid);
       } catch (storeErr) {
-        console.warn('⚠️ Could not pre-load local messages:', storeErr);
+        logger.warn('app','⚠️ Could not pre-load local messages:', storeErr);
       }
 
       return { success: true, emailVerified: true };
     } catch (err) {
-      console.error('Login error:', err);
-      return { success: false, message: (err as any).message || 'Login failed' };
+      logger.error('app','Login error:', err);
+      return { success: false, message: err instanceof Error ? err.message : 'Login failed' };
     } finally {
       setIsAuthenticating(false);
       loginInProgress.current = false;
@@ -694,14 +765,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
 
-  const register = useCallback(async (email: string, username: string, password: string): Promise<any> => {
+  const register = useCallback(async (email: string, username: string, password: string): Promise<{ success: boolean; emailVerified?: boolean; message?: string; user?: Record<string, unknown>; username?: string }> => {
     setIsAuthenticating(true);
     try {
       const result = await authService.registerUser(email, username, password);
 
       if (!result.success) {
-        console.error('Registration failed:', result.message);
-        return result;
+        logger.error('app','Registration failed:', result.message);
+        return { success: false, message: result.message ?? undefined };
       }
 
       // Registration successful - user needs to verify email
@@ -715,7 +786,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         about: '',
       };
       setCurrentUser(user);
-      setAuthUid(result.user?.uid || null); // Store auth UID for internal Firestore paths
+      setAuthUid((result as { user?: { uid?: string } }).user?.uid || null); // Store auth UID for internal Firestore paths
       setNeedsVerification(true);
       setIsOnboarded(false);
 
@@ -723,10 +794,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // (see the Native Permissions useEffect). Requesting here is too early
       // and causes crashes when combined with the post-verification flow.
 
-      return { success: true, emailVerified: false, user: result.user };
+      return { success: true, emailVerified: false, user: (result as { user?: Record<string, unknown> }).user };
     } catch (err) {
-      console.error('Registration error:', err);
-      return { success: false, message: (err as any).message || 'Registration failed' };
+      logger.error('app','Registration error:', err);
+      return { success: false, message: err instanceof Error ? err.message : 'Registration failed' };
     } finally {
       setIsAuthenticating(false);
     }
@@ -742,6 +813,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setContacts([]);
       setMessages({});
       setChatRequests([]);
+      setChats([]);
+      setCalls([]);
+      setStatuses([]);
+      setGroups([]);
+      setStarredMessages([]);
+      setTypingContacts({});
       
       // Cleanup all Firebase listeners
       presenceUnsubscribeRef.current?.();
@@ -751,15 +828,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
       outgoingRequestsUnsubscribeRef.current?.();
       conversationsUnsubscribeRef.current?.();
 
+      // Cleanup socket connection
+      socketService.disconnect();
+
+      // Clear FCM token (best-effort, don't block logout)
+      try {
+        const { getMessaging, deleteToken } = await import('firebase/messaging');
+        const messaging = getMessaging();
+        deleteToken(messaging).catch(() => {});
+      } catch { /* Firebase not configured */ }
+
+      // Revoke server session token (best-effort)
+      clearServerToken();
+
+      // Clear socket token from localStorage
+      localStorage.removeItem('socket_token');
+      localStorage.removeItem('socketId');
+
       clearKeyCache(); // Clear encryption keys on logout
 
       // Reset onboarding state so next login goes through full flow
       permissionManager.resetOnboardingState().catch(() => {});
     } catch (err) {
-      console.error('Logout error:', err);
+      logger.error('app','Logout error:', err);
     } finally {
       setIsAuthenticating(false);
-      navigate('/login');
+      navigate('/onboarding');
     }
   }, [navigate]);
 
@@ -783,11 +877,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // If we already finished the initial check, don't do it again
       if (initialAuthChecked.current) return;
 
-      console.log('🔍 Initial Auth Check:', currentFirebaseUser ? `User ${currentFirebaseUser.email}` : 'No user detected');
+      logger.info('app','🔍 Initial Auth Check:', currentFirebaseUser ? `User ${currentFirebaseUser.email}` : 'No user detected');
       
       try {
         if (currentFirebaseUser) {
-          console.log('📧 Email verified:', currentFirebaseUser.emailVerified);
+          logger.info('app','📧 Email verified:', currentFirebaseUser.emailVerified);
           if (currentFirebaseUser.emailVerified) {
             // Fetch profile — always resolve via auth UID first, since displayName
             // on the auth profile may be a human name (e.g. "preetb") while the
@@ -800,7 +894,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             try {
               // PRIMARY: Query by uid field to find the Firestore doc.
               // The doc ID IS the custom handle / Quidec ID (e.g. "preetb.5815").
-              console.log('📥 Resolving profile via auth UID:', currentFirebaseUser.uid);
+              logger.info('app','📥 Resolving profile via auth UID:', currentFirebaseUser.uid);
               const q = query(collection(db, 'users'), where('uid', '==', currentFirebaseUser.uid));
               const querySnapshot = await getDocs(q);
 
@@ -813,12 +907,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
                 name = data.displayName || name;
                 // userId = custom handle from doc ID (preferred) or username field
                 userId = userDoc.id || data.username || currentFirebaseUser.uid;
-                console.log('✅ Profile resolved via uid:', { name, userId, docId: userDoc.id });
+                logger.info('app','✅ Profile resolved via uid:', { name, userId, docId: userDoc.id });
                 setIsOnboarded(true);
               } else {
                 // Fallback: displayName might be the custom handle itself
                 const handle = currentFirebaseUser.displayName || currentFirebaseUser.email?.split('@')[0] || 'User';
-                console.warn('⚠️ No doc found by uid, trying displayName as doc ID:', handle);
+                logger.warn('app','⚠️ No doc found by uid, trying displayName as doc ID:', handle);
                 const handleDoc = await getDoc(doc(db, 'users', handle));
                 if (handleDoc.exists()) {
                   const rawData = handleDoc.data();
@@ -827,16 +921,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
                   avatar = data.photoURL || avatar;
                   name = data.displayName || name;
                   userId = data.username || handle;
-                  console.log('✅ Profile resolved via displayName:', { name, userId });
+                  logger.info('app','✅ Profile resolved via displayName:', { name, userId });
                 } else {
-                  console.warn('⚠️ All profile lookups failed, using displayName as userId');
+                  logger.warn('app','⚠️ All profile lookups failed, using displayName as userId');
                   userId = handle;
                   name = handle;
                 }
                 setIsOnboarded(true);
               }
             } catch (docErr) {
-              console.warn('⚠️ Profile fetch skipped (error):', docErr);
+              logger.warn('app','⚠️ Profile fetch skipped (error):', docErr);
               // Last resort: use displayName (could be human name, but never auth UID)
               const handle = currentFirebaseUser.displayName || currentFirebaseUser.email?.split('@')[0] || 'User';
               userId = handle;
@@ -856,7 +950,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             setAuthUid(currentFirebaseUser.uid); // Store auth UID for internal Firestore paths
             setNeedsVerification(false);
             // Moved isOnboarded to inside the if/else above
-            console.log('🚀 Finalizing state: ONBOARDED');
+            logger.info('app','🚀 Finalizing state: ONBOARDED');
 
             // Background initializations
             initializeProductionCollections().catch(() => {});
@@ -868,10 +962,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
             // Initialize E2EE key pair (ECDH + HKDF + Ratchet)
             import('../../utils/e2ee').then(({ ensureKeyPair }) => {
-              ensureKeyPair(user.userId).catch(err => console.warn('⚠️ E2EE key pair init skipped:', err));
+              ensureKeyPair(user.userId).catch(err => logger.warn('app','⚠️ E2EE key pair init skipped:', err));
             });
           } else {
-            console.log('🚀 Finalizing state: NEEDS_VERIFICATION');
+            logger.info('app','🚀 Finalizing state: NEEDS_VERIFICATION');
             
             // Resolve custom username for unverified users.
             // displayName was set to the custom ID (e.g. "preet.5815") during registration.
@@ -883,7 +977,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
                 customUsernameForUnverified = customUsername;
               }
             } catch (err) {
-              console.warn('⚠️ Could not fetch custom username for unverified user:', err);
+              logger.warn('app','⚠️ Could not fetch custom username for unverified user:', err);
             }
             
             setCurrentUser({
@@ -899,13 +993,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
         } else {
           // No user - but give it a tiny bit of extra time to be absolutely sure
-          console.log('❓ No user found yet, verifying...');
+          logger.info('app','❓ No user found yet, verifying...');
           await new Promise(r => setTimeout(r, 500));
           
           // Re-check current user from auth object directly
           const reCheckUser = authService.getCurrentUserSync(); 
           if (!reCheckUser) {
-            console.log('🚀 Finalizing state: NOT_LOGGED_IN');
+            logger.info('app','🚀 Finalizing state: NOT_LOGGED_IN');
             setCurrentUser(null);
             setIsOnboarded(false);
             setNeedsVerification(false);
@@ -915,12 +1009,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
         }
       } catch (err) {
-        console.error('❌ Auth init error:', err);
+        logger.error('app','❌ Auth init error:', err);
         setIsOnboarded(false);
       } finally {
         setIsAuthenticating(false);
         initialAuthChecked.current = true;
-        console.log('🏁 Auth Initialization Complete');
+        logger.info('app','🏁 Auth Initialization Complete');
       }
     });
 
@@ -937,7 +1031,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       try {
         const firebaseUser = await authService.reloadUser();
         if (firebaseUser?.emailVerified) {
-          console.log('✅ Email verification detected! Updating app state...');
+          logger.info('app','✅ Email verification detected! Updating app state...');
           
           // Fetch updated profile — resolve via auth UID first
           let about = 'Available';
@@ -949,16 +1043,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
             // PRIMARY: Query by uid field to find the Firestore doc
             const q = query(collection(db, 'users'), where('uid', '==', firebaseUser.uid));
             const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout')), 5000));
-            const querySnapshot = await Promise.race([getDocs(q), timeout]) as any;
+            const querySnapshot = await Promise.race([getDocs(q), timeout]) as { empty: boolean; docs: Array<{ data(): Record<string, unknown>; id: string }> };
 
             if (querySnapshot && !querySnapshot.empty) {
               const userDoc = querySnapshot.docs[0];
               const rawData = userDoc.data();
               const data = await decryptUserData(userDoc.id, rawData).catch(() => rawData);
-              about = data.about || about;
-              avatar = data.photoURL || avatar;
-              name = data.displayName || name;
-              userId = userDoc.id || data.username || firebaseUser.uid;
+              about = (data.about as string) || about;
+              avatar = (data.photoURL as string) || avatar;
+              name = (data.displayName as string) || name;
+              userId = userDoc.id || (data.username as string) || firebaseUser.uid;
             } else {
               // Fallback: displayName might be the custom handle
               const handle = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User';
@@ -976,7 +1070,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               }
             }
           } catch (docErr) {
-            console.warn('⚠️ Profile fetch skipped:', docErr);
+            logger.warn('app','⚠️ Profile fetch skipped:', docErr);
             const handle = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User';
             userId = handle;
             name = handle;
@@ -1006,10 +1100,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           // Mark onboarding complete for crash recovery
           permissionManager.markOnboardingComplete().catch(() => {});
 
-          console.log('🚀 Email verified! User is now onboarded');
+          logger.info('app','🚀 Email verified! User is now onboarded');
         }
       } catch (err) {
-        console.warn('⚠️ Verification check error:', err);
+        logger.warn('app','⚠️ Verification check error:', err);
       }
     };
 
@@ -1038,7 +1132,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
         // If the email in Firebase Auth differs from our local state, sync it
         if (latestEmail !== currentUser.email) {
-          console.log(`📧 Email change detected: ${currentUser.email} → ${latestEmail}`);
+          logger.info('app',`📧 Email change detected: ${currentUser.email} → ${latestEmail}`);
 
           // Update Firestore
           const userRef = doc(db, 'users', currentUser.userId);
@@ -1050,10 +1144,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
           // Update local state
           setCurrentUser((prev) => (prev ? { ...prev, email: latestEmail } : null));
-          console.log('✅ Email synced to Firestore and local state');
+          logger.info('app','✅ Email synced to Firestore and local state');
           toast.success('Email updated successfully', { description: `Your email has been changed to ${latestEmail}` });
         }
-      } catch (err) {
+      } catch {
         // Silently ignore — this is a background check
       }
     }, 5000);
@@ -1073,20 +1167,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const alreadyCompleted = await permissionManager.hasCompletedOnboarding();
 
         if (!alreadyCompleted) {
-          console.log('🛡️ First-time onboarding: requesting Android permissions...');
+          logger.info('app','🛡️ First-time onboarding: requesting Android permissions...');
 
           const hasAsked = await permissionManager.hasAskedPermissions();
 
           if (!hasAsked) {
             const result = await permissionManager.requestAllPermissions();
-            console.log('📱 Permissions granted:', result);
+            logger.info('app','📱 Permissions granted:', result);
           } else {
-            console.log('⚠️ Permissions were asked but onboarding did not complete — requesting missing only');
+            logger.info('app','⚠️ Permissions were asked but onboarding did not complete — requesting missing only');
             const result = await permissionManager.requestMissingPermissions();
-            console.log('📱 Permission status:', result);
+            logger.info('app','📱 Permission status:', result);
           }
         } else {
-          console.log('✅ Onboarding already completed — skipping camera/mic/storage permissions');
+          logger.info('app','✅ Onboarding already completed — skipping camera/mic/storage permissions');
         }
 
         // ALWAYS check notification permission — even for returning users.
@@ -1098,7 +1192,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           await permissionManager.savePermissionStatus(saved);
         }
       } catch (err) {
-        console.warn('⚠️ Permission initialization error (non-fatal):', err);
+        logger.warn('app','⚠️ Permission initialization error (non-fatal):', err);
       }
     };
 
@@ -1160,7 +1254,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
                 if (sqliteStatus && sqliteStatus !== msg.status) {
                   const P: Record<string, number> = { sent: 0, delivered: 1, read: 2 };
                   if ((P[sqliteStatus] ?? 0) > (P[msg.status] ?? 0)) {
-                    return { ...msg, status: sqliteStatus as any };
+                    return { ...msg, status: sqliteStatus as Message['status'] };
                   }
                 }
                 return msg;
@@ -1223,11 +1317,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           return prev;
         });
 
-        console.log(`📦 Loaded local messages for ${chatIds.length} chats`);
+        logger.info('app',`📦 Loaded local messages for ${chatIds.length} chats`);
         // Mark chats as loaded so skeleton loaders disappear and real data shows
         if (!cancelled) setChatsLoaded(true);
       } catch (err) {
-        console.warn('⚠️ Failed to load local messages:', err);
+        logger.warn('app','⚠️ Failed to load local messages:', err);
         // Still mark as loaded even on error to avoid permanent skeleton
         if (!cancelled) setChatsLoaded(true);
       }
@@ -1235,11 +1329,120 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     loadLocalMessages();
     return () => { cancelled = true; };
-  }, [currentUser, isOnboarded]);
+  }, [currentUser, isOnboarded, sortChatsByTime]);
+
+  // ─── Pull-to-refresh: Re-fetch chats from local store without full reload ──
+  const refreshChats = useCallback(async () => {
+    if (!currentUser) return;
+    try {
+      const chatIds = await listLocalChatIds(currentUser.userId);
+      if (chatIds.length === 0) return;
+
+      const localData = await loadAllChats(currentUser.userId, chatIds);
+      const myId = currentUser.userId;
+
+      setMessages(prev => {
+        const next = { ...prev };
+        for (const [chatId, storedMsgs] of Object.entries(localData)) {
+          if (storedMsgs.length === 0) continue;
+          if (!next[chatId] || next[chatId].length === 0) {
+            next[chatId] = storedMsgs.map(m => ({
+              id: m.id,
+              chatId: m.chatId,
+              content: m.content,
+              type: m.type,
+              senderId: m.senderId,
+              timestamp: m.timestamp,
+              status: m.status,
+              imageUrl: m.mediaPath || undefined,
+              replyToId: m.replyToId,
+              replyToContent: m.replyToContent,
+              replyToSender: m.replyToSender,
+              expiresAt: m.expiresAt,
+              isEdited: m.isEdited,
+              keyVersion: m.keyVersion,
+              hmac: m.hmac,
+              isStarred: m.isStarred,
+              reactions: m.reactions,
+            }));
+          } else {
+            const statusMap = new Map(storedMsgs.map(m => [m.id, m.status]));
+            next[chatId] = next[chatId].map(msg => {
+              const sqliteStatus = statusMap.get(msg.id);
+              if (sqliteStatus && sqliteStatus !== msg.status) {
+                const P: Record<string, number> = { sent: 0, delivered: 1, read: 2 };
+                if ((P[sqliteStatus] ?? 0) > (P[msg.status] ?? 0)) {
+                  return { ...msg, status: sqliteStatus as Message['status'] };
+                }
+              }
+              return msg;
+            });
+          }
+        }
+        return next;
+      });
+
+      setChats(prev => {
+        const existingMap = new Map(prev.map(c => [c.id, c]));
+        const newChats: Chat[] = [];
+
+        for (const [chatId, storedMsgs] of Object.entries(localData)) {
+          if (storedMsgs.length === 0) continue;
+
+          let contactId = chatId;
+          if (chatId.startsWith(myId + '_')) {
+            contactId = chatId.slice(myId.length + 1);
+          } else if (chatId.endsWith('_' + myId)) {
+            contactId = chatId.slice(0, chatId.length - myId.length - 1);
+          }
+
+          const lastMsg = storedMsgs[storedMsgs.length - 1];
+          const unreadCount = storedMsgs.filter(
+            m => m.senderId !== myId && m.status !== 'read'
+          ).length;
+
+          const existing = existingMap.get(chatId);
+          if (existing) {
+            const existingTime = existing.lastMessageTime ? new Date(existing.lastMessageTime).getTime() : 0;
+            const sqliteTime = lastMsg.timestamp ? new Date(lastMsg.timestamp).getTime() : 0;
+            if (!existing.lastMessage || sqliteTime > existingTime) {
+              existingMap.set(chatId, {
+                ...existing,
+                lastMessage: lastMsg.content,
+                lastMessageTime: lastMsg.timestamp,
+                lastMessageSender: lastMsg.senderId,
+                unreadCount,
+              });
+            }
+          } else {
+            newChats.push({
+              id: chatId,
+              contactId,
+              lastMessage: lastMsg.content,
+              lastMessageTime: lastMsg.timestamp,
+              lastMessageSender: lastMsg.senderId,
+              unreadCount,
+            });
+          }
+        }
+
+        if (newChats.length > 0 || existingMap.size !== prev.length) {
+          return sortChatsByTime([...existingMap.values(), ...newChats]);
+        }
+        return prev;
+      });
+    } catch (err) {
+      logger.warn('app', '⚠️ Pull-to-refresh failed:', err);
+    }
+  }, [currentUser, sortChatsByTime]);
 
   // Store chat list in ref so the listener callback always sees latest chats without re-subscribing
   const chatsRef = useRef(chats);
   chatsRef.current = chats;
+
+  // Store contacts in ref so the listener callback always sees latest contacts without re-subscribing
+  const contactsRef = useRef(contacts);
+  contactsRef.current = contacts;
 
   useEffect(() => {
     if (!currentUser) return;
@@ -1278,7 +1481,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       // If updating avatar and it's a dataURL (new selection from camera/file picker)
       if (updates.avatar && updates.avatar.startsWith('data:')) {
-        console.log('📦 Saving profile picture directly...');
+        logger.info('app','📦 Saving profile picture directly...');
         // Store the compressed dataURL directly in Firestore (within 1MB doc limit)
         avatarToSave = updates.avatar;
         // Update resolved URL immediately for UI responsiveness
@@ -1295,9 +1498,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       // Update local state
       setCurrentUser((prev) => (prev ? { ...prev, ...updates, avatar: avatarToSave || prev.avatar } : null));
-      console.log('✅ Profile saved to Firestore and local storage');
+      logger.info('app','✅ Profile saved to Firestore and local storage');
     } catch (err) {
-      console.error('❌ Failed to save profile:', err);
+      logger.error('app','❌ Failed to save profile:', err);
       throw err;
     }
   }, [currentUser]);
@@ -1323,9 +1526,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       // Update local state
       setCurrentUser((prev) => (prev ? { ...prev, email: latestEmail } : null));
-      console.log('✅ Email updated to:', latestEmail);
-    } catch (err: any) {
-      console.error('❌ Failed to update email:', err);
+      logger.info('app','✅ Email updated to:', latestEmail);
+    } catch (err: unknown) {
+      logger.error('app','❌ Failed to update email:', err);
       throw err;
     }
   }, [currentUser]);
@@ -1355,7 +1558,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }, { merge: true }).catch(() => {});
     }
 
-    console.log(`⏱️ Disappearing messages ${ttlSeconds > 0 ? `enabled (${ttlSeconds}s)` : 'disabled'} for chat ${chatId}`);
+    logger.info('app',`⏱️ Disappearing messages ${ttlSeconds > 0 ? `enabled (${ttlSeconds}s)` : 'disabled'} for chat ${chatId}`);
   }, [currentUser]);
 
   /** Get remaining seconds for the last message in a chat, or 0 if disabled */
@@ -1404,10 +1607,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const remaining = stored.filter(m => !expiredIds.includes(m.id));
           if (remaining.length !== stored.length) {
             await saveMessages(currentUser.userId, chatId, remaining);
-            console.log(`🧹 Removed ${expiredIds.length} expired message(s) from local store for chat ${chatId}`);
+            logger.info('app',`🧹 Removed ${expiredIds.length} expired message(s) from local store for chat ${chatId}`);
           }
         } catch (err) {
-          console.warn('⚠️ Failed to persist expired message cleanup:', err);
+          logger.warn('app','⚠️ Failed to persist expired message cleanup:', err);
         }
       }
     }, 10000);
@@ -1432,14 +1635,45 @@ export function AppProvider({ children }: { children: ReactNode }) {
         });
         if (Object.keys(timers).length > 0) {
           setDisappearingTimers(prev => ({ ...prev, ...timers }));
-          console.log(`⏱️ Loaded disappearing message settings for ${Object.keys(timers).length} chats`);
+          logger.info('app',`⏱️ Loaded disappearing message settings for ${Object.keys(timers).length} chats`);
         }
       } catch (err) {
-        console.warn('⚠️ Could not load disappearing message settings:', err);
+        logger.warn('app','⚠️ Could not load disappearing message settings:', err);
       }
     };
     loadSettings();
   }, [currentUser, isOnboarded]);
+
+  // ─── Helper: Convert raw contact to UI Contact ────────────────────────────
+
+  const normalizeContact = useCallback((rawContact: RawContact, index: number): Contact => {
+    const name = rawContact.displayName || rawContact.name || rawContact.username || `User ${index}`;
+    const contactHandle = rawContact.handle || rawContact.id || rawContact.username || `user${index}`;
+    const userId = contactHandle;
+    
+    return {
+      id: contactHandle,
+      userId,
+      name,
+      avatar: rawContact.avatar || rawContact.photoURL || null,
+      avatarColor: getAvatarColor(userId),
+      initials: getInitials(name),
+      isOnline: rawContact.isOnline ?? rawContact.online ?? false,
+      lastSeen: (() => {
+        const ls = rawContact.lastSeen;
+        if (!ls) return 'offline';
+        if (typeof ls === 'string') {
+          const d = new Date(ls);
+          return isNaN(d.getTime()) ? ls : `last seen ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+        }
+        if (ls instanceof Date) return `last seen ${ls.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+        if (typeof ls === 'object' && 'toDate' in ls && typeof (ls as { toDate?: unknown }).toDate === 'function') return `last seen ${(ls as { toDate: () => Date }).toDate().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+        if (typeof ls === 'object' && 'seconds' in ls && typeof (ls as { seconds?: unknown }).seconds === 'number') return `last seen ${new Date((ls as { seconds: number }).seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+        try { const d = new Date(ls as string | number); return isNaN(d.getTime()) ? 'offline' : `last seen ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`; } catch { return 'offline'; }
+      })(),
+      about: rawContact.about || '',
+    };
+  }, []);
 
   // ─── Initialize Real-time Listeners ───────────────────────────────────────
   // This is the main initialization that runs after isOnboarded becomes true.
@@ -1451,12 +1685,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
 
     const uid = currentUser.userId;
-    console.log('🔗 Establishing real-time Firebase listeners for', uid);
+    logger.info('app','🔗 Establishing real-time Firebase listeners for', uid);
 
     // Small delay to let any in-flight permission dialogs settle
     // before starting async initialization
     const INIT_DELAY_MS = 500;
-    let onboardingMarkedComplete = false;
 
     const initializeAll = async () => {
       await new Promise(resolve => setTimeout(resolve, INIT_DELAY_MS));
@@ -1469,13 +1702,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setNotificationsEnabled(settings.notifications);
         // Wire up foreground notification callback to trigger message delivery
         setOnMessageCallback((type: string, fromName: string) => {
-          console.log(`📬 Foreground notification: ${fromName} sent ${type}`);
+          logger.info('app',`📬 Foreground notification: ${fromName} sent ${type}`);
           // Flush any queued offline messages on notification wake
           flushMessageQueue(uid).catch(() => {});
         });
-        console.log('✅ Push notifications initialized');
+        logger.info('app','✅ Push notifications initialized');
       } catch (err) {
-        console.warn('⚠️ Notification init failed (non-fatal):', err);
+        logger.warn('app','⚠️ Notification init failed (non-fatal):', err);
       }
 
       // 0.0.0 Server Auth — obtain JWT for Socket.IO connection
@@ -1483,115 +1716,114 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const token = await ensureServerAuth();
         if (token) {
           setServerToken(token);
-          console.log('✅ Server JWT obtained — Socket.IO connection will initialize');
+          logger.info('app','✅ Server JWT obtained — Socket.IO connection will initialize');
           // Initialize socket message service with current user
           socketMessageService.init(uid);
         } else {
-          console.warn('⚠️ Server auth failed — Socket.IO messaging unavailable');
+          logger.warn('app','⚠️ Server auth failed — Socket.IO messaging unavailable');
         }
       } catch (err) {
-        console.warn('⚠️ Server auth init failed (non-fatal):', err);
+        logger.warn('app','⚠️ Server auth init failed (non-fatal):', err);
       }
 
       // 0.0.1 Web push fallback: on web, fcm.js exits early — use Firebase Messaging SDK
-      if (!(window as any).Capacitor?.isNativePlatform?.()) {
+      if (!((window as unknown as Record<string, unknown>).Capacitor as { isNativePlatform?: () => boolean })?.isNativePlatform?.()) {
         try {
           const { initializePushNotifications: initWebPush, getFCMToken } = await import('../../utils/firebase');
           await initWebPush((payload) => {
-            console.log('📬 Web foreground message:', payload);
+            logger.info('app','📬 Web foreground message:', payload);
             // Flush queued messages when foreground notification arrives
             flushMessageQueue(uid).catch(() => {});
           });
           const token = await getFCMToken();
           if (token) {
-            console.log('✅ Web FCM token obtained');
+            logger.info('app','✅ Web FCM token obtained');
           }
         } catch (err) {
-          console.warn('⚠️ Web push init failed (non-fatal):', err);
+          logger.warn('app','⚠️ Web push init failed (non-fatal):', err);
         }
       }
 
       // 0.1 Initialize notification channels (Android 8+)
       try {
         await initializeNotificationChannels();
-        console.log('✅ Android notification channels initialized');
+        logger.info('app','✅ Android notification channels initialized');
       } catch (err) {
-        console.warn('⚠️ Notification channels init failed (non-fatal):', err);
+        logger.warn('app','⚠️ Notification channels init failed (non-fatal):', err);
       }
 
       // 0.2 Initialize settings persistence (load from native storage + Firebase)
       try {
         const loadedSettings = await initSettingsPersistence(uid);
         setSettings(prev => ({ ...prev, ...loadedSettings }));
-        console.log('✅ Settings loaded from native storage and Firebase');
+        logger.info('app','✅ Settings loaded from native storage and Firebase');
       } catch (err) {
-        console.warn('⚠️ Settings persistence init failed (non-fatal):', err);
+        logger.warn('app','⚠️ Settings persistence init failed (non-fatal):', err);
       }
 
       // 0.3 Load privacy settings
       try {
         await getPrivacySettings(uid);
-        console.log('✅ Privacy settings loaded');
+        logger.info('app','✅ Privacy settings loaded');
       } catch (err) {
-        console.warn('⚠️ Privacy settings load failed (non-fatal):', err);
+        logger.warn('app','⚠️ Privacy settings load failed (non-fatal):', err);
       }
 
       // 0.4 Load account security settings
       try {
         await getAccountSecuritySettings(uid);
-        console.log('✅ Account security settings loaded');
+        logger.info('app','✅ Account security settings loaded');
       } catch (err) {
-        console.warn('⚠️ Security settings load failed (non-fatal):', err);
+        logger.warn('app','⚠️ Security settings load failed (non-fatal):', err);
       }
 
       // 0.5 Create device session and listen for linked devices
       try {
         const pushToken = localStorage.getItem('fcm_token');
         await createDeviceSession(uid, 'mobile', pushToken || undefined);
-        console.log('✅ Device session created for linked devices');
+        logger.info('app','✅ Device session created for linked devices');
       } catch (err) {
-        console.warn('⚠️ Device session creation failed (non-fatal):', err);
+        logger.warn('app','⚠️ Device session creation failed (non-fatal):', err);
       }
 
       // 0.6 Listen to device sessions for real-time updates
       try {
         deviceSessionUnsubscribeRef.current = listenToDeviceSessions(uid, (sessions) => {
-          console.log('📱 Active devices: ' + sessions.length);
+          logger.info('app','📱 Active devices: ' + sessions.length);
         });
       } catch (err) {
-        console.warn('⚠️ Device session listener failed (non-fatal):', err);
+        logger.warn('app','⚠️ Device session listener failed (non-fatal):', err);
       }
 
       // 0.7 Mark onboarding as complete ONLY after all initialization succeeded
       // This is the crash-recovery flag that prevents re-requesting permissions
       try {
         await permissionManager.markOnboardingComplete();
-        onboardingMarkedComplete = true;
-        console.log('✅ Onboarding marked complete');
+        logger.info('app','✅ Onboarding marked complete');
       } catch (err) {
-        console.warn('⚠️ Failed to mark onboarding complete:', err);
+        logger.warn('app','⚠️ Failed to mark onboarding complete:', err);
       }
 
       // 0.8 Run data retention cleanup (non-blocking, fire-and-forget)
       try {
         const { dataRetention } = await import('../../utils/services/dataRetention');
         dataRetention.runAllCleanup(uid).catch(err => {
-          console.warn('⚠️ Data retention cleanup failed (non-fatal):', err);
+          logger.warn('app','⚠️ Data retention cleanup failed (non-fatal):', err);
         });
       } catch (err) {
-        console.warn('⚠️ Data retention module load failed (non-fatal):', err);
+        logger.warn('app','⚠️ Data retention module load failed (non-fatal):', err);
       }
     };
 
     // Run initialization in background (don't block listener setup)
     initializeAll().catch(err => {
-      console.error('❌ Unexpected error during initialization:', err);
+      logger.error('app','❌ Unexpected error during initialization:', err);
     });
 
     // Service Worker message listener — navigate to conversation when notification is clicked
     const swMessageHandler = (event: MessageEvent) => {
       if (event.data?.type === 'OPEN_CONVERSATION' && event.data?.conversationId) {
-        console.log('📬 SW: Navigate to conversation', event.data.conversationId);
+        logger.info('app','📬 SW: Navigate to conversation', event.data.conversationId);
         setActiveChatId(event.data.conversationId);
       }
     };
@@ -1643,9 +1875,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
               const ls = status.lastSeen;
               if (!ls) return 'offline';
               const fmt = { hour: '2-digit', minute: '2-digit' } as const;
-              if (typeof ls?.toDate === 'function') return ls.toDate().toLocaleTimeString([], fmt);
-              if (typeof ls?.seconds === 'number') return new Date(ls.seconds * 1000).toLocaleTimeString([], fmt);
-              try { const d = new Date(ls); return isNaN(d.getTime()) ? 'offline' : d.toLocaleTimeString([], fmt); } catch { return 'offline'; }
+              if (typeof ls === 'object' && ls !== null && 'toDate' in ls && typeof (ls as { toDate?: unknown }).toDate === 'function') return (ls as { toDate: () => Date }).toDate().toLocaleTimeString([], fmt);
+              if (typeof ls === 'number') return new Date(ls).toLocaleTimeString([], fmt);
+              if (typeof ls === 'object' && 'toDate' in ls && typeof (ls as { toDate?: unknown }).toDate === 'function') return (ls as { toDate: () => Date }).toDate().toLocaleTimeString([], fmt);
+              if (typeof ls === 'object' && 'seconds' in ls && typeof (ls as { seconds?: unknown }).seconds === 'number') return new Date((ls as { seconds: number }).seconds * 1000).toLocaleTimeString([], fmt);
+              try { const d = new Date(ls as string | number); return isNaN(d.getTime()) ? 'offline' : d.toLocaleTimeString([], fmt); } catch { return 'offline'; }
             })()}`,
           };
         }
@@ -1654,25 +1888,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
     });
 
     // 3. Listen to Friend Requests (Incoming + Outgoing)
-    const incomingRequestsRef = { current: [] as any[] };
-    const outgoingRequestsRef = { current: [] as any[] };
+    const incomingRequestsRef = { current: [] as Record<string, unknown>[] };
+    const outgoingRequestsRef = { current: [] as Record<string, unknown>[] };
 
     const mergeRequests = () => {
-      const incoming = incomingRequestsRef.current.map((req: any) => ({
-        id: req.id,
-        contactId: req.fromUid,
+      const incoming = incomingRequestsRef.current.map((req: Record<string, unknown>): ChatRequest => ({
+        id: req.id as string,
+        contactId: req.fromUid as string,
         direction: 'incoming' as const,
         status: 'pending' as const,
         timestamp: normalizeFirestoreTimestamp(req.createdAt),
-        previewMessage: `Friend request from ${req.fromUsername || req.fromUid}`,
+        previewMessage: `Friend request from ${(req.fromUsername || req.fromUid) as string}`,
       }));
-      const outgoing = outgoingRequestsRef.current.map((req: any) => ({
-        id: req.id,
-        contactId: req.toUid,
+      const outgoing = outgoingRequestsRef.current.map((req: Record<string, unknown>): ChatRequest => ({
+        id: req.id as string,
+        contactId: req.toUid as string,
         direction: 'outgoing' as const,
         status: 'pending' as const,
         timestamp: normalizeFirestoreTimestamp(req.createdAt),
-        previewMessage: `Friend request to ${req.toUsername || req.toUid}`,
+        previewMessage: `Friend request to ${(req.toUsername || req.toUid) as string}`,
       }));
       setChatRequests([...incoming, ...outgoing]);
     };
@@ -1688,28 +1922,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
     });
 
     // 4. Listen to Incoming Messages (RTDB transient pipe - messages deleted after receipt)
-    console.log(`👂 Setting up RTDB delivery listener for user: ${uid}`);
+    logger.info('app',`👂 Setting up RTDB delivery listener for user: ${uid}`);
     conversationsUnsubscribeRef.current = messageService.listenToIncomingMessages(uid, async (msg) => {
-      console.log('📬 New incoming message via Pipe:', msg.id, 'from:', msg.fromUid, 'conv:', msg.conversationId);
-      const chatId = msg.conversationId || msg.fromUid;
+      logger.info('app','📬 New incoming message via Pipe:', msg.id, 'from:', msg.fromUid, 'conv:', msg.conversationId);
+      const chatId = (msg.conversationId || msg.fromUid) as string;
 
-      let decryptedContent = msg.content;
+      let decryptedContent = (msg.content || '') as string;
       if (msg.isEncrypted && msg.content) {
         try {
-          const decrypted = await decryptMessageV2(msg.content, msg.fromUid, uid);
+          const decrypted = await decryptMessageV2(msg.content as string, msg.fromUid as string, uid);
           decryptedContent = decrypted.content || '';
         } catch {
-          console.warn('⚠️ Failed to decrypt incoming pipe message:', msg.id);
+          logger.warn('app','⚠️ Failed to decrypt incoming pipe message:', msg.id);
           decryptedContent = '[Message could not be decrypted]';
         }
       }
 
-      const incomingMsg = mapFirestoreMessage({ ...msg, content: decryptedContent }, chatId);
+      const incomingMsg = mapFirestoreMessage({ ...msg, content: decryptedContent } as Record<string, unknown>, chatId);
 
       setMessages((prev) => {
         const existing = prev[chatId] || [];
         // Deduplicate — RTDB pipe may arrive before or after the Firestore listener
-        if (existing.some(m => m.id === incomingMsg.id)) return prev;
+        if (existing.some((m: Message) => m.id === incomingMsg.id)) return prev;
         return {
           ...prev,
           [chatId]: [...existing, incomingMsg],
@@ -1719,27 +1953,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // Persist incoming message to local SQLite so it survives refresh
       try {
         await appendLocalMessage(uid, {
-          id: msg.id || incomingMsg.id,
+          id: (msg.id as string) || incomingMsg.id,
           chatId,
-          senderId: msg.fromUid,
+          senderId: msg.fromUid as string,
           content: decryptedContent,
-          type: (msg.messageType || 'text') as any,
+          type: (msg.messageType || 'text') as Message['type'],
           timestamp: incomingMsg.timestamp,
-          status: 'delivered' as any,
-          mediaPath: msg.mediaUrl || undefined,
-          replyToId: msg.replyToId || undefined,
-          replyToContent: msg.replyToContent || undefined,
-          replyToSender: msg.replyToSender || undefined,
+          status: 'delivered' as Message['status'],
+          mediaPath: msg.mediaUrl as string | undefined,
+          replyToId: msg.replyToId as string | undefined,
+          replyToContent: msg.replyToContent as string | undefined,
+          replyToSender: msg.replyToSender as string | undefined,
         });
       } catch (persistErr) {
-        console.warn('⚠️ Failed to persist incoming pipe message to SQLite:', persistErr);
+        logger.warn('app','⚠️ Failed to persist incoming pipe message to SQLite:', persistErr);
       }
 
       // Send delivery receipt back to sender (📨 double tick)
       try {
-        await messageService.markMessageDelivered(chatId, msg.id, msg.fromUid);
+        await messageService.markMessageDelivered(chatId, msg.id as string, msg.fromUid as string);
       } catch (err) {
-        console.warn('⚠️ Failed to send delivery receipt:', err);
+        logger.warn('app','⚠️ Failed to send delivery receipt:', err);
       }
 
       // Update chat preview (sort by most recent first)
@@ -1755,12 +1989,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
             } : c)
           : [{
               id: chatId,
-              contactId: msg.fromUid,
+              contactId: msg.fromUid as string,
               lastMessage: incomingMsg.content,
               lastMessageTime: incomingMsg.timestamp,
               lastMessageSender: incomingMsg.senderId,
               unreadCount: 1
-            }, ...prev];
+            } as Chat, ...prev];
         return sortChatsByTime(updated);
       });
 
@@ -1768,11 +2002,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // This bypasses the markAsRead guard which skips when unreadCount is already 0
       if (activeChatIdRef.current === chatId && currentUser) {
         try {
-          await messageService.markAllMessagesAsRead(chatId, currentUser.userId, msg.fromUid);
+          await messageService.markAllMessagesAsRead(chatId, currentUser.userId, msg.fromUid as string);
           const { markChatMessagesRead } = await import('../../utils/sqliteMessageStore');
           await markChatMessagesRead(currentUser.userId, chatId);
         } catch (err) {
-          console.warn('⚠️ Failed to send immediate read receipts:', err);
+          logger.warn('app','⚠️ Failed to send immediate read receipts:', err);
         }
       }
     });
@@ -1787,7 +2021,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     // 6. Listen to Receipts (delivered double tick, read double blue tick)
     const STATUS_PRIORITY: Record<string, number> = { sent: 0, delivered: 1, read: 2 };
     const unsubscribeReceipts = messageService.listenToReceipts(uid, async (receipt) => {
-      console.log(`📨 Received receipt: ${receipt.type} for ${receipt.messageId}`);
+      logger.info('app',`📨 Received receipt: ${receipt.type} for ${receipt.messageId}`);
 
       const newStatus = receipt.type === 'delivered' ? 'delivered' : 'read';
 
@@ -1810,9 +2044,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       try {
         const { updateMessageStatus } = await import('../../utils/sqliteMessageStore');
         await updateMessageStatus(uid, receipt.conversationId, receipt.messageId, newStatus);
-        console.log(`💾 Receipt status saved to local .bin: ${receipt.messageId} → ${newStatus}`);
+        logger.info('app',`💾 Receipt status saved to local .bin: ${receipt.messageId} → ${newStatus}`);
       } catch (err) {
-        console.warn('⚠️ Failed to persist receipt to local .bin:', err);
+        logger.warn('app','⚠️ Failed to persist receipt to local .bin:', err);
       }
 
       // Persist to Firestore so status survives sender refresh
@@ -1826,14 +2060,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
           status: newStatus,
           [newStatus === 'read' ? 'readAt' : 'deliveredAt']: Date.now(),
         }, { merge: true });
-      } catch (err) {
+      } catch {
         // Non-critical — local state and SQLite already updated
       }
     });
 
     // 7. Listen to Deletions (cross-device message deletion sync)
     const unsubscribeDeletions = messageService.listenToDeletions(uid, async (payload) => {
-      console.log(`🗑️ Received deletion for message: ${payload.messageId}`);
+      logger.info('app',`🗑️ Received deletion for message: ${payload.messageId}`);
 
       setMessages(prev => {
         const chatMessages = prev[payload.conversationId];
@@ -1852,22 +2086,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const { deleteMessageById } = await import('../../utils/sqliteMessageStore');
         await deleteMessageById(uid, payload.conversationId, payload.messageId);
       } catch (err) {
-        console.warn('⚠️ Failed to sync deletion to local store:', err);
-      }
-    });
-
-    // 5. Global Call Signaling Listener (Detect Incoming Calls) — DISABLED (PeerJS down)
-    const unsubscribeSignaling = presenceService.listenToSignaling(uid, (data) => {
-      if (data.type === 'webrtc-offer') {
-        console.log('📞 Incoming call detected from:', data.fromUid, '(calls disabled, ignoring)');
+        logger.warn('app','⚠️ Failed to sync deletion to local store:', err);
       }
     });
 
     // 7. Listen to user's groups
     const unsubscribeGroups = groupService.listenToUserGroups(uid, (userGroups) => {
-      setGroups(userGroups);
+      setGroups(userGroups as unknown as GroupData[]);
       // Sync groups into contacts list so they appear in chat list
-      const groupContacts: Contact[] = userGroups.map((g: any) => ({
+      const groupContacts: Contact[] = (userGroups as unknown as GroupData[]).map((g) => ({
         id: g.groupId,
         userId: g.groupId,
         name: g.name,
@@ -1895,16 +2122,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // Create chat entries for groups that don't have one yet
       setChats(prev => {
         const existingGroupChatIds = new Set(prev.filter(c => {
-          const contact = contacts.find(ct => ct.id === c.contactId);
+          const contact = contactsRef.current.find(ct => ct.id === c.contactId);
           return contact?.isGroup;
         }).map(c => c.id));
-        const newChatEntries: Chat[] = userGroups
-          .filter((g: any) => !existingGroupChatIds.has(g.groupId))
-          .map((g: any) => ({
+        const newChatEntries: Chat[] = (userGroups as unknown as GroupData[])
+          .filter((g) => !existingGroupChatIds.has(g.groupId))
+          .map((g) => ({
             id: g.groupId,
             contactId: g.groupId,
             lastMessage: g.lastMessage || '',
-            lastMessageTime: g.lastMessageTime ? new Date(g.lastMessageTime.seconds * 1000).toLocaleTimeString() : '',
+            lastMessageTime: g.lastMessageTime ? normalizeFirestoreTimestamp(g.lastMessageTime) : '',
             lastMessageSender: g.lastMessageSender || '',
             unreadCount: 0,
           }));
@@ -1914,12 +2141,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     // 8. Listen to my own statuses
     statusUnsubscribeRef.current = statusService.listenToUserStatuses(uid, (rawStatuses) => {
-      const mapped: Status[] = rawStatuses.map((s: any) => ({
-        id: s.statusId || s.id,
+      const mapped: Status[] = rawStatuses.map((s: Record<string, unknown>) => ({
+        id: (s.statusId || s.id) as string,
         contactId: uid,
-        content: s.content || '',
-        type: s.type || 'text',
-        backgroundColor: s.backgroundColor || '#4D91FB',
+        content: (s.content || '') as string,
+        type: (s.type || 'text') as Status['type'],
+        backgroundColor: (s.backgroundColor || '#4D91FB') as string,
         timestamp: normalizeFirestoreTimestamp(s.createdAt),
         viewed: true, // my own statuses are always "viewed"
       }));
@@ -1928,14 +2155,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     // 9. Listen to call history
     callHistoryUnsubscribeRef.current = callService.listenToCallHistory(uid, (records) => {
-      console.log(`📞 [AppContext] Call history update: ${records.length} records`);
-      const mapped: CallRecord[] = records.map((r: any) => ({
-        id: r.callId || r.id,
-        contactId: r.contactId,
-        type: r.type || 'voice',
-        direction: r.direction || 'outgoing',
+      logger.info('app',`📞 [AppContext] Call history update: ${records.length} records`);
+      const mapped: CallRecord[] = records.map((r) => ({
+        id: r.id,
+        contactId: r.contactId as string,
+        type: (r.type || 'voice') as CallRecord['type'],
+        direction: (r.direction || 'outgoing') as CallRecord['direction'],
         // duration is stored as seconds (number); format as "M:SS" — only show if > 0
-        duration: r.duration > 0 ? `${Math.floor(r.duration / 60)}:${(r.duration % 60).toString().padStart(2, '0')}` : undefined,
+        duration: typeof r.duration === 'number' && r.duration > 0 ? `${Math.floor(r.duration / 60)}:${(r.duration % 60).toString().padStart(2, '0')}` : undefined,
         timestamp: normalizeFirestoreTimestamp(r.timestamp),
       }));
       setCalls(mapped);
@@ -1974,7 +2201,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         // App went to background — after 5 seconds, mark offline with local timestamp
         backgroundTimer = setTimeout(() => {
           presenceService.setUserOffline(uid);
-          console.log('😴 App backgrounded >5s — marked offline');
+          logger.info('app','😴 App backgrounded >5s — marked offline');
         }, 5000);
       } else {
         // App came to foreground — cancel any pending offline timer, mark online immediately
@@ -1983,14 +2210,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
           backgroundTimer = null;
         }
         presenceService.setUserOnline(uid, currentUser?.name || uid);
-        console.log('👁️ App foreground — marked online');
+        logger.info('app','👁️ App foreground — marked online');
       }
     };
 
     const handleBeforeUnload = () => {
       // App killed / tab closed — immediately mark offline with local timestamp
       presenceService.setUserOffline(uid);
-      console.log('🔌 beforeunload — marked offline immediately');
+      logger.info('app','🔌 beforeunload — marked offline immediately');
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -2015,7 +2242,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       incomingCallUnsubscribeRef.current?.();
       unsubscribeReceipts?.();
       unsubscribeDeletions?.();
-      unsubscribeSignaling();
       unsubscribeGroups();
       deviceSessionUnsubscribeRef.current?.();
       Object.values(groupMessageListenersRef.current).forEach(unsub => unsub());
@@ -2028,13 +2254,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       socketMessageService.destroy();
       clearServerToken();
     };
-  }, [currentUser, isOnboarded, navigate]);
+  }, [currentUser, isOnboarded, navigate, chatsLoaded, contacts, ensureChatListener, normalizeContact, settings.notifications, sortChatsByTime]);
 
   // ─── Android Back Button Handler ──────────────────────────────────────────
   // Register ONCE on mount — uses refs to read current state without re-registering.
 
   useEffect(() => {
-    let handler: any;
+    let handler: { remove: () => void } | undefined;
     CapacitorApp.addListener('backButton', () => {
       const path = window.location.hash.replace(/^#/, '') || window.location.pathname;
 
@@ -2059,10 +2285,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       // Already on chats tab with no sub-route — minimize the app
       CapacitorApp.minimizeApp();
-    }).then((handle: any) => { handler = handle; });
+    }).then((handle) => { handler = handle; });
 
     return () => { handler?.remove?.(); };
-  }, []); // Empty deps — register once, read refs inside
+  }, [navigate]);
 
   // ─── Friend Status Listeners (reacts to contacts changes) ─────────────────
 
@@ -2099,14 +2325,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     capped.forEach(friendUid => {
       if (statusListenersRef.current[friendUid]) return; // already listening
       statusListenersRef.current[friendUid] = statusService.listenToUserStatuses(friendUid, (rawStatuses) => {
-        const mapped: Status[] = rawStatuses.map((s: any) => ({
-          id: s.statusId || s.id,
+        const mapped: Status[] = rawStatuses.map((s) => ({
+          id: (s.statusId as string) || (s.id as string),
           contactId: friendUid,
-          content: s.content || '',
-          type: s.type || 'text',
-          backgroundColor: s.backgroundColor || '#4D91FB',
+          content: (s.content as string) || '',
+          type: ((s.type as string) || 'text') as 'text' | 'image',
+          backgroundColor: (s.backgroundColor as string) || '#4D91FB',
           timestamp: normalizeFirestoreTimestamp(s.createdAt),
-          viewed: (s.viewedBy || []).includes(uid),
+          viewed: Array.isArray(s.viewedBy) ? (s.viewedBy as string[]).includes(uid) : false,
         }));
         // Merge into the statuses state, replacing this friend's statuses
         setStatuses(prev => {
@@ -2131,7 +2357,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!currentUser || groups.length === 0) return;
 
     // Unsubscribe from old listeners for groups no longer in the list
-    const currentGroupIds = new Set(groups.map((g: any) => g.groupId));
+    const currentGroupIds = new Set(groups.map((g: GroupData) => g.groupId));
     Object.keys(groupMessageListenersRef.current).forEach(gid => {
       if (!currentGroupIds.has(gid)) {
         groupMessageListenersRef.current[gid]();
@@ -2140,25 +2366,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
     });
 
     // Attach listeners for new groups
-    groups.forEach((g: any) => {
+    groups.forEach((g: GroupData) => {
       if (groupMessageListenersRef.current[g.groupId]) return; // already listening
 
-      groupMessageListenersRef.current[g.groupId] = groupService.listenToGroupMessages(g.groupId, (msgs) => {
+      groupMessageListenersRef.current[g.groupId] = groupService.listenToGroupMessages(g.groupId, (rawMsgs) => {
+        const msgs = rawMsgs as FirestoreGroupMessage[];
         if (msgs.length === 0) return;
         const lastMsg = msgs[msgs.length - 1];
-        const senderId = lastMsg.senderId || lastMsg.fromUid || '';
+        const senderId = (lastMsg.senderId || lastMsg.fromUid || '') as string;
         const isMyMessage = senderId === currentUser.userId;
 
         // Calculate new messages since last callback
         const prevCount = groupMessageCountRef.current[g.groupId] || 0;
         const newCount = msgs.length;
-        const newMsgsSinceLast = Math.max(0, newCount - prevCount);
+        const _newMsgsSinceLast = Math.max(0, newCount - prevCount);
         groupMessageCountRef.current[g.groupId] = newCount;
 
         // Count new messages from others (not from me)
         const newUnreadFromOthers = isMyMessage
           ? 0
-          : msgs.slice(prevCount).filter((m: any) => (m.senderId || m.fromUid) !== currentUser.userId).length;
+          : msgs.slice(prevCount).filter((m) => ((m.senderId || m.fromUid) as string) !== currentUser.userId).length;
 
         // Update chat list preview (sort by most recent first)
         setChats(prev => {
@@ -2166,7 +2393,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           if (existing) {
             return sortChatsByTime(prev.map(c => c.id === g.groupId ? {
               ...c,
-              lastMessage: lastMsg.content || '',
+              lastMessage: (lastMsg.content || '') as string,
               lastMessageTime: normalizeFirestoreTimestamp(lastMsg.timestamp),
               lastMessageSender: senderId,
               // Only increment unread if not viewing this chat AND there are new messages from others
@@ -2181,14 +2408,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         // Always update messages state for this group (same pattern as ensureChatListener
         // for 1:1 chats — keeps messages fresh regardless of which chat is active).
         {
-          const mappedMessages: Message[] = msgs.map((m: any) => ({
-            id: m.id,
+          const mappedMessages: Message[] = msgs.map((m) => ({
+            id: m.id as string,
             chatId: g.groupId,
-            senderId: m.senderId || m.fromUid || '',
-            content: m.content || '',
+            senderId: (m.senderId || m.fromUid || '') as string,
+            content: (m.content || '') as string,
             type: (m.messageType || 'text') as Message['type'],
             timestamp: normalizeFirestoreTimestamp(m.timestamp),
-            status: 'sent',
+            status: 'sent' as const,
             imageUrl: m.mediaUrl || undefined,
             replyToId: m.replyToId || undefined,
             replyToContent: m.replyToContent || undefined,
@@ -2207,37 +2434,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       Object.values(groupMessageListenersRef.current).forEach(unsub => unsub());
       groupMessageListenersRef.current = {};
     };
-  }, [currentUser, groups]);
-
-  // ─── Helper: Convert raw contact to UI Contact ────────────────────────────
-
-  const normalizeContact = useCallback((rawContact: any, index: number): Contact => {
-    const name = rawContact.displayName || rawContact.name || rawContact.username || `User ${index}`;
-    const contactHandle = rawContact.handle || rawContact.id || rawContact.username || `user${index}`;
-    const userId = contactHandle;
-    
-    return {
-      id: contactHandle,
-      userId,
-      name,
-      avatar: rawContact.avatar || rawContact.photoURL || null,
-      avatarColor: getAvatarColor(userId),
-      initials: getInitials(name),
-      isOnline: rawContact.isOnline ?? rawContact.online ?? false,
-      lastSeen: (() => {
-        const ls = rawContact.lastSeen;
-        if (!ls) return 'offline';
-        if (typeof ls === 'string') {
-          const d = new Date(ls);
-          return isNaN(d.getTime()) ? ls : `last seen ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-        }
-        if (typeof ls?.toDate === 'function') return `last seen ${ls.toDate().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-        if (typeof ls?.seconds === 'number') return `last seen ${new Date(ls.seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-        try { const d = new Date(ls); return isNaN(d.getTime()) ? 'offline' : `last seen ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`; } catch { return 'offline'; }
-      })(),
-      about: rawContact.about || '',
-    };
-  }, []);
+  }, [currentUser, groups, sortChatsByTime]);
 
   // ─── Group Methods (must be before sendMessage) ──────────────────────────
 
@@ -2325,7 +2522,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [currentUser]
+    [currentUser, disappearingTimers, groups]
   );
 
   // ─── Chat Methods ─────────────────────────────────────────────────────────
@@ -2391,7 +2588,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       let finalImageUrl = extra?.imageUrl;
       let finalTotalChunks = 0;
       if (mediaFile) {
-        console.log(`📦 Chunking and encrypting ${type} for local vault...`);
+        logger.info('app',`📦 Chunking and encrypting ${type} for local vault...`);
         try {
           const mediaRef = await uploadMediaWithProgress(
             mediaFile,
@@ -2413,13 +2610,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
           if (localPreviewUrl && localPreviewUrl.startsWith('blob:')) URL.revokeObjectURL(localPreviewUrl);
         } catch (err) {
-          console.error('❌ Media chunking failed:', err);
+          logger.error('app','❌ Media chunking failed:', err);
           toast.error('Media upload failed');
         }
       }
 
       // 3. Send via Socket.IO (falls back to offline queue if disconnected)
-      console.log(`📤 sendMessage: from=${myId} to=${toUid} chatId=${chatId}`);
+      logger.info('app',`📤 sendMessage: from=${myId} to=${toUid} chatId=${chatId}`);
       try {
         await socketMessageService.sendMessage({
           to: toUid,
@@ -2430,7 +2627,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           tempId: msgId,
           conversationId: chatId,
         });
-        console.log('📤 Message sent via Socket.IO');
+        logger.info('app','📤 Message sent via Socket.IO');
         // Update status from 'sending' to 'sent'
         setMessages((prev) => ({
           ...prev,
@@ -2439,7 +2636,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ),
         }));
       } catch (err) {
-        console.error('❌ Socket.IO send failed, queuing offline:', err);
+        logger.error('app','❌ Socket.IO send failed, queuing offline:', err);
         // Fall back to offline queue
         const result = await sendMessageWhenAvailable(currentUser.userId, toUid, content, {
           messageType: type as 'text' | 'image' | 'video' | 'audio' | 'document' | 'link',
@@ -2454,12 +2651,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
           totalChunks: finalTotalChunks,
         });
         if (result.status === 'queued') {
-          console.log(`📴 Message queued for offline delivery (${result.messageId})`);
+          logger.info('app',`📴 Message queued for offline delivery (${result.messageId})`);
           toast.info('Message will be sent when you\'re back online');
         }
       }
     },
-    [currentUser, groups, sendGroupMessage]
+    [currentUser, groups, sendGroupMessage, contacts, disappearingTimers]
   );
 
   // ─── Start Chat ────────────────────────────────────────────────────────────
@@ -2470,13 +2667,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       // If contactId is self, try to derive the other user from contacts list
       if (contactId === currentUser.userId && contacts.length > 0) {
-        console.warn('⚠️ startChat called with self — contacts:', contacts.map(c => c.id));
+        logger.warn('app','⚠️ startChat called with self — contacts:', contacts.map(c => c.id));
       }
 
       // Check if a chat already exists with this contact
       const existingChat = chats.find(c => c.contactId === contactId);
       if (existingChat) {
-        console.log(`ℹ️ Chat already exists: ${existingChat.id}`);
+        logger.info('app',`ℹ️ Chat already exists: ${existingChat.id}`);
         return existingChat.id;
       }
 
@@ -2493,10 +2690,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         unreadCount: 0,
       };
       setChats(prev => [newChat, ...prev]);
-      console.log(`✅ New chat started: ${conversationId} with ${contactId}`);
+      logger.info('app',`✅ New chat started: ${conversationId} with ${contactId}`);
       return conversationId;
     },
-    [currentUser, chats]
+    [currentUser, chats, contacts]
   );
 
   // ─── Group Methods ────────────────────────────────────────────────────────
@@ -2594,7 +2791,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
         // Persist locally
         updateMessageReactions(currentUser.userId, chatId, messageId, nextReactions)
-          .catch(err => console.warn('⚠️ Failed to persist reaction locally:', err));
+          .catch(err => logger.warn('app','⚠️ Failed to persist reaction locally:', err));
 
         // Sync with Firestore (optional but good for persistence)
         messageService.reactToMessage(chatId, messageId, nextReactions);
@@ -2628,13 +2825,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           await markChatMessagesRead(currentUser.userId, chatId);
           const localMsgs = await loadMessages(currentUser.userId, chatId);
           const unreadReceived = localMsgs.filter(
-            (m: any) => m.senderId !== currentUser.userId && m.status !== 'delivered' && m.status !== 'read'
+            (m: StoredMessage) => m.senderId !== currentUser.userId && m.status !== 'delivered' && m.status !== 'read'
           );
           for (const m of unreadReceived) {
             await messageService.markMessageDelivered(chatId, m.id, contactId);
           }
         } catch (err) {
-          console.warn('⚠️ Failed to send catch-up delivery receipts:', err);
+          logger.warn('app','⚠️ Failed to send catch-up delivery receipts:', err);
         }
       }
       setChats((prev) => prev.map(c => c.id === chatId ? { ...c, unreadCount: 0 } : c));
@@ -2652,7 +2849,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setMessages({});
     setChats(prev => prev.map(c => ({ ...c, lastMessage: '', lastMessageTime: '', unreadCount: 0 })));
     
-    console.log('🧹 All chats cleared locally.');
+    logger.info('app','🧹 All chats cleared locally.');
   }, []);
 
   const clearChat = useCallback(async (chatId: string) => {
@@ -2664,7 +2861,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setMessages(prev => ({ ...prev, [chatId]: [] }));
     setChats(prev => prev.map(c => c.id === chatId ? { ...c, lastMessage: '', lastMessageTime: '', unreadCount: 0 } : c));
     
-    console.log(`🧹 Chat ${chatId} cleared locally.`);
+    logger.info('app',`🧹 Chat ${chatId} cleared locally.`);
+  }, []);
+
+  const toggleMuteChat = useCallback((chatId: string) => {
+    setMutedChats(prev => {
+      const next = prev.includes(chatId)
+        ? prev.filter(id => id !== chatId)
+        : [...prev, chatId];
+      localStorage.setItem('veill_muted_chats', JSON.stringify(next));
+      return next;
+    });
   }, []);
 
   const deleteMessage = useCallback(async (chatId: string, messageId: string) => {
@@ -2675,10 +2882,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const chatMessages = prev[chatId] || [];
       const targetMsg = chatMessages.find(m => m.id === messageId);
 
-      // 2. Cleanup server chunks if this is a media message
+      // 2. Cleanup server .veill file if this is a media message
       if (targetMsg?.imageUrl && targetMsg.totalChunks && targetMsg.totalChunks > 0) {
-        import('../../utils/socketChunkRelay').then(({ deleteChunksFromServer }) => {
-          deleteChunksFromServer(targetMsg.imageUrl!).catch(() => {});
+        import('../../utils/socketChunkRelay').then(({ deleteVeillFromServer }) => {
+          deleteVeillFromServer(targetMsg.imageUrl!);
         }).catch(() => {});
       }
 
@@ -2717,7 +2924,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const { deleteMessageById } = await import('../../utils/sqliteMessageStore');
       await deleteMessageById(currentUser.userId, chatId, messageId);
     } catch (err) {
-      console.warn('⚠️ Failed to delete message from local store:', err);
+      logger.warn('app','⚠️ Failed to delete message from local store:', err);
     }
   }, [currentUser]);
 
@@ -2743,13 +2950,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           linkTitle: foundMsg.linkTitle,
           linkDomain: foundMsg.linkDomain,
         });
-      } catch (err: any) {
-        console.error(`❌ Failed to forward message ${msgId}:`, err.message);
+      } catch (err: unknown) {
+        logger.error('app',`❌ Failed to forward message ${msgId}:`, err instanceof Error ? err.message : err);
         errors.push(msgId);
       }
     }
     if (errors.length > 0) {
-      console.warn(`⚠️ ${errors.length}/${messageIds.length} messages failed to forward`);
+      logger.warn('app',`⚠️ ${errors.length}/${messageIds.length} messages failed to forward`);
     }
   }, [currentUser, messages, sendMessage]);
 
@@ -2811,7 +3018,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const { StatusBar, Style } = await import('@capacitor/status-bar');
         await StatusBar.setStyle({ style: isDark ? Style.Dark : Style.Light });
         await StatusBar.setBackgroundColor({ color: isDark ? '#000000' : '#F0F2F5' });
-      } catch (err) {
+      } catch {
         // Not on mobile or plugin failed
       }
     };
@@ -2832,8 +3039,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       
       // Also save to native storage and sync to Firebase
       if (currentUser) {
-        saveSettingsToNative(next).catch(err => console.warn('⚠️ Failed to save to native storage:', err));
-        syncSettingsToFirebase(currentUser.userId, next).catch(err => console.warn('⚠️ Failed to sync to Firebase:', err));
+        const persistenceReady = next as unknown as import('../../utils/settingsPersistence').AppSettings;
+        saveSettingsToNative(persistenceReady).catch(err => logger.warn('app','⚠️ Failed to save to native storage:', err));
+        syncSettingsToFirebase(currentUser.userId, persistenceReady).catch(err => logger.warn('app','⚠️ Failed to sync to Firebase:', err));
       }
       
       return next;
@@ -2852,7 +3060,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const mediaRef = await uploadMediaWithProgress(mediaFile, 'image', currentUser.userId, currentUser.userId);
           mediaUrl = mediaRef.fileId;
         } catch (err) {
-          console.error('❌ Media upload for status failed:', err);
+          logger.error('app','❌ Media upload for status failed:', err);
         }
       }
 
@@ -2909,9 +3117,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setActiveIncomingCall(null);
   }, []);
 
+  const lastCallSaveRef = useRef<Record<string, number>>({});
+
   const saveCallRecord = useCallback(
     async (contactId: string, type: 'voice' | 'video', direction: 'incoming' | 'outgoing' | 'missed', duration?: number) => {
       if (!currentUser) return;
+
+      // Dedup: ignore if same contact+type+direction saved within 10 seconds
+      const dedupKey = `${contactId}:${type}:${direction}`;
+      const now = Date.now();
+      if (lastCallSaveRef.current[dedupKey] && now - lastCallSaveRef.current[dedupKey] < 10000) {
+        return;
+      }
+      lastCallSaveRef.current[dedupKey] = now;
+
       const contact = contacts.find(c => c.id === contactId);
       await callService.saveCallRecord(currentUser.userId, {
         callId: `call_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
@@ -2921,7 +3140,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         type,
         direction,
         duration,
-        timestamp: new Date().toISOString(),
+        timestamp: Date.now(),
       });
     },
     [currentUser, contacts],
@@ -2965,7 +3184,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       try {
         await updateMessageStar(currentUser.userId, chatId, messageId, newStarred);
       } catch (err) {
-        console.error('❌ Failed to persist star toggle:', err);
+        logger.error('app','❌ Failed to persist star toggle:', err);
       }
 
       // Refresh starred messages list
@@ -2989,7 +3208,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         await updateMessageContent(currentUser.userId, chatId, messageId, newContent, true);
         messageService.syncEditToFirestore(chatId, messageId, newContent);
       } catch (err) {
-        console.error('Failed to persist edited message:', err);
+        logger.error('app','Failed to persist edited message:', err);
       }
     },
     [currentUser],
@@ -3007,7 +3226,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const searchUsers = useCallback(async (query: string) => {
     if (!currentUser) return;
     const results = await userService.searchUsers(query, currentUser.userId);
-    const normalized = results.map((u: any, i: number) => normalizeContact(u, i));
+    const normalized = results.map((u: RawContact, i: number) => normalizeContact(u, i));
     setDiscoverableContacts(normalized);
   }, [currentUser, normalizeContact]);
 
@@ -3035,21 +3254,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (cancelled) return;
       if (currentUser?.avatar && currentUser.avatar.startsWith('image_')) {
         try {
-          console.log(`🔍 Resolving avatar hash: ${currentUser.avatar} (Attempt ${retryCount + 1})`);
+          logger.info('app',`🔍 Resolving avatar hash: ${currentUser.avatar} (Attempt ${retryCount + 1})`);
           const url = await loadMediaWithCache(currentUser.avatar, 'image', currentUser.userId, currentUser.userId);
           if (!cancelled) {
             setCurrentUserAvatarUrl(url);
-            console.log('✅ Avatar resolved successfully');
+            logger.info('app','✅ Avatar resolved successfully');
           }
         } catch (err) {
           if (cancelled) return;
-          console.warn(`⚠️ Failed to resolve avatar hash (Attempt ${retryCount + 1}):`, err);
+          logger.warn('app',`⚠️ Failed to resolve avatar hash (Attempt ${retryCount + 1}):`, err);
           
           if (retryCount < maxRetries) {
             retryCount++;
             retryTimer = setTimeout(resolveAvatar, 500 * retryCount);
           } else {
-            console.error('❌ Max retries reached for avatar resolution');
+            logger.error('app','❌ Max retries reached for avatar resolution');
             setCurrentUserAvatarUrl(null);
           }
         }
@@ -3079,15 +3298,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const activeContact = contacts.find(c => c.id === activeChat.contactId);
     const isGroupChat = !!activeContact?.isGroup;
 
-    let unsubGroupTyping: (() => void) | undefined;
-    let cancelled = false;
+    let _unsubGroupTyping: (() => void) | undefined;
+    const _cancelled = false;
 
     if (isGroupChat) {
-      console.log(`⌨️ Listening for group typing in ${activeChatId}`);
+      logger.info('app',`⌨️ Listening for group typing in ${activeChatId}`);
       const unsubscribeGroupTyping = typingService.listenToGroupTyping(
         activeChatId,
         currentUser.userId,
-        (isAnyoneTyping: boolean) => {
+        (typingUsers: string[]) => {
+          const isAnyoneTyping = typingUsers.filter(u => u !== currentUser.userId).length > 0;
           setTypingContacts(prev => ({
             ...prev,
             [activeChatId]: isAnyoneTyping,
@@ -3099,7 +3319,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     // ── 1:1 typing ──
     const contact = activeChat.contactId;
-    console.log(`⌨️ Listening for typing in ${activeChatId}`);
+    logger.info('app',`⌨️ Listening for typing in ${activeChatId}`);
     const unsubscribe = typingService.listenToTyping(currentUser.userId, contact, (typingData) => {
       setTypingContacts(prev => ({
         ...prev,
@@ -3116,7 +3336,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       try {
         const { setNotificationsEnabled } = await import('../../utils/fcm');
         setNotificationsEnabled(settings.notifications);
-      } catch (err) {
+      } catch {
         // ignore
       }
     };
@@ -3178,6 +3398,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     markAsRead,
     clearAllChats,
     clearChat,
+    mutedChats,
+    toggleMuteChat,
     deleteMessage,
     deleteMessageForMe,
     forwardMessages,
@@ -3209,6 +3431,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     transferOwnership,
     updateGroupInfo,
     markGroupRead,
+    refreshChats,
   };
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

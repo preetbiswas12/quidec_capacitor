@@ -1,9 +1,9 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, memo } from 'react';
 import type { ReactNode } from 'react';
 import {
   X, Search, Bell, Trash2, MessageSquare, Play,
   FileText, ExternalLink, Download, Image as ImageIcon, Link as LinkIcon,
-  Camera, Edit3, Check, ChevronRight, ShieldAlert, LogOut, UserPlus,
+  Camera, Edit3, Check, ShieldAlert, LogOut, UserPlus,
 } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { motion, AnimatePresence } from 'motion/react';
@@ -11,6 +11,7 @@ import { toast } from 'sonner';
 import { useApp } from '../context/AppContext';
 import Avatar from './Avatar';
 import { loadMediaWithCache } from '../../utils/mediaUploadHandler';
+import { blockUser } from '../../utils/privacySettingsManager';
 
 interface Props {
   contactId: string;
@@ -49,11 +50,11 @@ function ThumbnailImage({ fileId, user1, user2, mediaType = 'image' }: { fileId:
   );
 }
 
-export default function ContactInfo({ contactId, chatId, onClose, onSearchChat }: Props) {
-  const navigate = useNavigate();
-  const { contacts, messages, updateContact, updateGroupInfo, addGroupMembers, removeGroupMember, leaveGroup, currentUser } = useApp();
+function ContactInfo({ contactId, chatId, onClose, onSearchChat }: Props) {
+  const _navigate = useNavigate();
+  const { contacts, messages, updateContact, updateGroupInfo, addGroupMembers, removeGroupMember, leaveGroup, currentUser, mutedChats, toggleMuteChat } = useApp();
   const contact = contacts.find(c => c.id === contactId);
-  const [isMuted, setIsMuted] = useState(false);
+  const isMuted = mutedChats.includes(contactId);
   const [mediaTab, setMediaTab] = useState<MediaTab>('media');
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [resolvedLightboxUrl, setResolvedLightboxUrl] = useState<string | null>(null);
@@ -90,14 +91,14 @@ export default function ContactInfo({ contactId, chatId, onClose, onSearchChat }
     e.target.value = '';
   };
 
-  const saveGroupName = () => {
+  const _saveGroupName = () => {
     if (groupNameEdit.trim()) updateContact(contactId, { name: groupNameEdit.trim() });
     setEditingGroupName(false);
   };
 
   // Pull real media/links/docs from this chat's messages
   const chatMessages = messages[chatId] || [];
-  const mediaMessages = chatMessages.filter(m => (m.type === 'image' || m.type === 'video') && (m as any).imageUrl);
+  const mediaMessages = chatMessages.filter(m => (m.type === 'image' || m.type === 'video') && m.imageUrl);
   const docMessages   = chatMessages.filter(m => m.type === 'document');
   const linkMessages  = chatMessages.filter(m => m.type === 'link');
   const totalShared   = mediaMessages.length + docMessages.length + linkMessages.length;
@@ -406,9 +407,9 @@ export default function ContactInfo({ contactId, chatId, onClose, onSearchChat }
                       <button
                         key={m.id}
                         className="aspect-square rounded-lg overflow-hidden bg-wa-secondary/20"
-                        onClick={() => setLightboxImage((m as any).imageUrl)}
+                        onClick={() => setLightboxImage(m.imageUrl ?? null)}
                       >
-                        <ThumbnailImage fileId={(m as any).imageUrl} user1={currentUser?.userId || ''} user2={contactId} mediaType={m.type} />
+                        <ThumbnailImage fileId={m.imageUrl ?? ''} user1={currentUser?.userId || ''} user2={contactId} mediaType={m.type} />
                       </button>
                     ))}
                   </div>
@@ -426,10 +427,25 @@ export default function ContactInfo({ contactId, chatId, onClose, onSearchChat }
                           <FileText size={20} className="text-wa-accent" />
                         </div>
                         <div className="flex-1 min-w-0">
-                          <p className="text-wa-primary text-sm font-medium truncate">{(m as any).fileName || 'Document'}</p>
-                          <p className="text-wa-text-muted text-xs">{(m as any).fileSize || 'Unknown size'}</p>
+                          <p className="text-wa-primary text-sm font-medium truncate">{m.fileName || 'Document'}</p>
+                          <p className="text-wa-text-muted text-xs">{m.fileSize || 'Unknown size'}</p>
                         </div>
-                        <Download size={18} className="text-wa-text-muted flex-shrink-0" />
+                        <button
+                          onClick={async () => {
+                            if (!m.imageUrl) { toast.info('Document not available'); return; }
+                            try {
+                              const url = await loadMediaWithCache(m.imageUrl, 'image', currentUser?.userId || '', contactId);
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.download = m.fileName || 'document';
+                              a.click();
+                            } catch { toast.error('Failed to download document'); }
+                          }}
+                          className="text-wa-text-muted hover:text-wa-accent p-1 rounded-full hover:bg-wa-accent/10 transition-colors flex-shrink-0"
+                          aria-label="Download document"
+                        >
+                          <Download size={18} />
+                        </button>
                       </div>
                     ))}
                   </div>
@@ -447,10 +463,18 @@ export default function ContactInfo({ contactId, chatId, onClose, onSearchChat }
                           <LinkIcon size={20} className="text-wa-accent" />
                         </div>
                         <div className="flex-1 min-w-0">
-                          <p className="text-wa-primary text-sm font-medium truncate">{(m as any).url || 'Link'}</p>
-                          <p className="text-wa-text-muted text-xs">{(m as any).linkTitle || ''}</p>
+                          <p className="text-wa-primary text-sm font-medium truncate">{m.linkUrl || 'Link'}</p>
+                          <p className="text-wa-text-muted text-xs">{m.linkTitle || ''}</p>
                         </div>
-                        <ExternalLink size={18} className="text-wa-text-muted flex-shrink-0" />
+                        <button
+                          onClick={() => {
+                            if (m.linkUrl) window.open(m.linkUrl, '_blank', 'noopener,noreferrer');
+                          }}
+                          className="text-wa-text-muted hover:text-wa-accent p-1 rounded-full hover:bg-wa-accent/10 transition-colors flex-shrink-0"
+                          aria-label="Open link"
+                        >
+                          <ExternalLink size={18} />
+                        </button>
                       </div>
                     ))}
                   </div>
@@ -485,16 +509,20 @@ export default function ContactInfo({ contactId, chatId, onClose, onSearchChat }
             <Bell size={20} className="text-wa-text-muted" />
             <span className="text-wa-primary font-medium">Mute notifications</span>
           </div>
-          <div onClick={() => setIsMuted(!isMuted)} className={`relative w-11 h-5 rounded-full transition-colors cursor-pointer ${isMuted ? 'bg-wa-accent' : 'bg-wa-secondary'}`}>
+          <div onClick={() => toggleMuteChat(contactId)} className={`relative w-11 h-5 rounded-full transition-colors cursor-pointer ${isMuted ? 'bg-wa-accent' : 'bg-wa-secondary'}`}>
             <motion.div animate={{ x: isMuted ? 24 : 2 }} className="absolute top-0.5 w-4 h-4 rounded-full bg-white shadow-sm" />
           </div>
         </div>
         
         <div
-          onClick={() => {
-            toast.info(`Blocking ${contact.name}`, {
-              description: 'You will no longer receive messages from this contact.',
-            });
+          onClick={async () => {
+            if (!currentUser) return;
+            try {
+              await blockUser(currentUser.userId, contact.userId);
+              toast.success(`Blocked ${contact.name}`);
+            } catch {
+              toast.error('Failed to block user');
+            }
           }}
           className="flex items-center gap-4 py-4 border-b border-wa-border/10 text-red-500 cursor-pointer hover:bg-wa-secondary/30 transition-colors"
         >
@@ -534,7 +562,17 @@ export default function ContactInfo({ contactId, chatId, onClose, onSearchChat }
       <AnimatePresence>
         {lightboxImage && (
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[200] bg-black/90 flex flex-col" onClick={() => setLightboxImage(null)}>
-            <div className="flex items-center justify-end p-3">
+            <div className="flex items-center justify-end p-3 gap-2">
+              <button onClick={(e) => {
+                e.stopPropagation();
+                if (!resolvedLightboxUrl) return;
+                const a = document.createElement('a');
+                a.href = resolvedLightboxUrl;
+                a.download = 'photo.jpg';
+                a.click();
+              }} className="text-white p-1 rounded-full hover:bg-white/10" aria-label="Download photo">
+                <Download size={22} />
+              </button>
               <button onClick={() => setLightboxImage(null)} className="text-white p-1 rounded-full hover:bg-white/10" aria-label="Close photo viewer">
                 <X size={24} />
               </button>
@@ -572,3 +610,5 @@ function EmptyState({ icon, message }: { icon: ReactNode; message: string }) {
     </div>
   );
 }
+
+export default memo(ContactInfo);

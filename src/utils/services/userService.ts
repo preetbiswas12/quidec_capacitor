@@ -7,13 +7,11 @@
  * Data schemas: User profile document with fields: uid, username, email, displayName, photoURL, emailVerified, createdAt, updatedAt, publicKey, isOnline, lastSeen, fcmToken, notificationsEnabled
  */
 
-import { getDoc, getDocs, doc, setDoc, updateDoc, collection, query, where, writeBatch, deleteDoc, limit } from 'firebase/firestore';
-import { Timestamp, serverTimestamp } from 'firebase/firestore';
+import { getDoc, getDocs, doc, updateDoc, collection, query, where, writeBatch, limit, type DocumentSnapshot } from 'firebase/firestore';
+import { serverTimestamp } from 'firebase/firestore';
 import logger from '../logger';
 import { db } from '../firebase';
-import { sanitizePathComponent } from './shared';
-import { validateEmail, validatePassword, validateUsername, loginLimiter, registerLimiter, validateDisplayName, validateAbout, profileUpdateLimiter } from '../validators';
-import { auth } from '../firebase';
+import { validateDisplayName, validateAbout, profileUpdateLimiter } from '../validators';
 import { decryptUserData, encryptUserData } from '../e2ee';
 
 export const userService = {
@@ -31,7 +29,7 @@ export const userService = {
       );
 
       const profilePromise = getDoc(doc(db, 'users', uid));
-      const userDoc = await Promise.race([profilePromise, timeoutPromise]) as any;
+      const userDoc = await Promise.race([profilePromise, timeoutPromise]) as DocumentSnapshot;
 
       if (!userDoc.exists()) {
         logger.warn('getUserProfile', `Profile not found for uid: ${uid}`);
@@ -47,14 +45,16 @@ export const userService = {
       } catch {
         return raw;
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
       const duration = Date.now() - startTime;
-      logger.error('getUserProfile', `Failed after ${duration}ms: ${error.message}`);
+      logger.error('getUserProfile', `Failed after ${duration}ms: ${message}`);
 
       // Return null for not found, throw for actual errors
-      if (error.code === 'permission-denied') {
+      const code = (error as { code?: string })?.code;
+      if (code === 'permission-denied') {
         throw new Error('Permission denied to access user profile');
-      } else if (error.code === 'unavailable') {
+      } else if (code === 'unavailable') {
         throw new Error('Firebase service temporarily unavailable');
       }
 
@@ -65,7 +65,7 @@ export const userService = {
   /**
    * Update user profile
    */
-  async updateUserProfile(uid: string, updates: Record<string, any>) {
+  async updateUserProfile(uid: string, updates: Record<string, unknown>) {
     const startTime = Date.now();
 
     try {
@@ -74,9 +74,9 @@ export const userService = {
       }
 
       // Validate specific fields if present
-      const sanitized: Record<string, any> = {};
-      if (updates.displayName !== undefined) sanitized.displayName = validateDisplayName(updates.displayName);
-      if (updates.about !== undefined) sanitized.about = validateAbout(updates.about);
+      const sanitized: Record<string, unknown> = {};
+      if (updates.displayName !== undefined) sanitized.displayName = validateDisplayName(updates.displayName as string);
+      if (updates.about !== undefined) sanitized.about = validateAbout(updates.about as string);
       if (updates.photoURL !== undefined) sanitized.photoURL = updates.photoURL;
       if (updates.notificationsEnabled !== undefined) sanitized.notificationsEnabled = updates.notificationsEnabled;
 
@@ -93,17 +93,19 @@ export const userService = {
       const duration = Date.now() - startTime;
       logger.info('updateUserProfile', `Profile updated in ${duration}ms`);
       return { success: true };
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
       const duration = Date.now() - startTime;
-      logger.error('updateUserProfile', `Failed after ${duration}ms: ${error.message}`);
+      logger.error('updateUserProfile', `Failed after ${duration}ms: ${message}`);
 
-      if (error.code === 'not-found') {
+      const code = (error as { code?: string })?.code;
+      if (code === 'not-found') {
         throw new Error('User profile not found');
-      } else if (error.code === 'permission-denied') {
+      } else if (code === 'permission-denied') {
         throw new Error('Permission denied to update profile');
       }
 
-      throw new Error(`Failed to update profile: ${error.message}`);
+      throw new Error(`Failed to update profile: ${message}`);
     }
   },
 
@@ -137,8 +139,9 @@ export const userService = {
           })
       );
       return results;
-    } catch (error: any) {
-      console.error('❌ Error searching users:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('user', `Error searching users: ${message}`);
       return [];
     }
   },
@@ -166,8 +169,9 @@ export const userService = {
       } catch {
         return raw;
       }
-    } catch (error: any) {
-      console.error('❌ Error getting user by username:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('user', `Error getting user by username: ${message}`);
       return null;
     }
   },
@@ -203,10 +207,11 @@ export const userService = {
 
       await batch.commit();
 
-      console.log(`✅ User account deleted`);
+      logger.info('user', 'User account deleted');
       return { success: true };
-    } catch (error: any) {
-      console.error('❌ Error deleting user account:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('user', `Error deleting user account: ${message}`);
       throw error;
     }
   },
@@ -222,8 +227,9 @@ export const userService = {
           read: true,
         }
       );
-    } catch (error: any) {
-      console.error('❌ Error marking notification as read:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('user', `Error marking notification as read: ${message}`);
     }
   },
 };

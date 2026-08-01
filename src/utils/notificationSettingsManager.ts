@@ -4,7 +4,9 @@
  * Uses Capacitor LocalNotifications plugin to configure native Android notifications
  */
 
-import { LocalNotifications } from '@capacitor/local-notifications';
+import { LocalNotifications, type Importance } from '@capacitor/local-notifications';
+import { Capacitor } from '@capacitor/core';
+import logger from './logger';
 
 export interface NotificationChannelConfig {
   id: string;
@@ -23,15 +25,15 @@ export interface NotificationChannelConfig {
 export async function initializeNotificationChannels(): Promise<void> {
   try {
     // Check if running on native Android
-    if (!(window as any).Capacitor?.isNativePlatform?.()) {
-      console.log('🌐 Web platform - skipping native notification channels');
+    if (!Capacitor.isNativePlatform()) {
+      logger.info('notifications', '🌐 Web platform - skipping native notification channels');
       return;
     }
 
     await createNotificationChannels();
-    console.log('✅ Android notification channels initialized');
+    logger.info('notifications', '✅ Android notification channels initialized');
   } catch (error) {
-    console.error('❌ Failed to initialize notification channels:', error);
+    logger.error('notifications', '❌ Failed to initialize notification channels:', error);
   }
 }
 
@@ -88,9 +90,9 @@ async function createNotificationChannels(): Promise<void> {
   try {
     const { Device } = await import('@capacitor/device');
     const info = await Device.getInfo();
-    const apiLevel = (info as any).androidSDKVersion || 0;
+    const apiLevel = (info as unknown as Record<string, unknown>).androidSDKVersion as number || 0;
     if (apiLevel > 0 && apiLevel < 26) {
-      console.log(`📱 Android API ${apiLevel} (< 26): notification channels not supported, skipping`);
+      logger.info('notifications', `📱 Android API ${apiLevel} (< 26): notification channels not supported, skipping`);
       return;
     }
   } catch {
@@ -98,7 +100,7 @@ async function createNotificationChannels(): Promise<void> {
   }
 
   if (!LocalNotifications.createChannel) {
-    console.log('ℹ️ LocalNotifications.createChannel not available, skipping channel creation');
+    logger.info('notifications', 'ℹ️ LocalNotifications.createChannel not available, skipping channel creation');
     return;
   }
 
@@ -108,18 +110,17 @@ async function createNotificationChannels(): Promise<void> {
       await LocalNotifications.createChannel({
         id: channel.id,
         name: channel.name,
-        importance: getChannelImportance(channel.importance),
+        importance: getChannelImportance(channel.importance) as Importance,
         sound: channel.sound,
         vibration: channel.vibration,
         lightColor: channel.lightColor,
-        bypassDnd: channel.bypassDnd || false,
-      } as any);
+      });
       created++;
     } catch (err) {
-      console.warn(`⚠️ Failed to create notification channel "${channel.id}":`, err);
+      logger.warn('notifications', `⚠️ Failed to create notification channel "${channel.id}":`, err);
     }
   }
-  console.log(`✅ Created ${created}/${channels.length} notification channels`);
+  logger.info('notifications', `✅ Created ${created}/${channels.length} notification channels`);
 }
 
 /**
@@ -144,21 +145,20 @@ export async function updateNotificationChannel(
   config: Partial<NotificationChannelConfig>
 ): Promise<void> {
   try {
-    if (!(window as any).Capacitor?.isNativePlatform?.()) return;
+    if (!Capacitor.isNativePlatform()) return;
 
     if (LocalNotifications.createChannel) {
       await LocalNotifications.createChannel({
         id: channelId,
         name: config.name || channelId,
-        importance: config.importance ? getChannelImportance(config.importance) : 3,
+        importance: config.importance ? getChannelImportance(config.importance) as Importance : 3 as Importance,
         sound: config.sound,
         vibration: config.vibration ?? true,
         lightColor: config.lightColor,
-        bypassDnd: config.bypassDnd ?? false,
-      } as any);
+      });
     }
   } catch (error) {
-    console.error(`❌ Failed to update notification channel ${channelId}:`, error);
+    logger.error('notifications', `❌ Failed to update notification channel ${channelId}:`, error);
   }
 }
 
@@ -170,12 +170,12 @@ export async function setChannelVibration(
   enabled: boolean
 ): Promise<void> {
   try {
-    if (!(window as any).Capacitor?.isNativePlatform?.()) return;
+    if (!Capacitor.isNativePlatform()) return;
 
     await updateNotificationChannel(channelId, { vibration: enabled });
-    console.log(`✅ Vibration ${enabled ? 'enabled' : 'disabled'} for channel: ${channelId}`);
+    logger.info('notifications', `✅ Vibration ${enabled ? 'enabled' : 'disabled'} for channel: ${channelId}`);
   } catch (error) {
-    console.error(`❌ Failed to set vibration for ${channelId}:`, error);
+    logger.error('notifications', `❌ Failed to set vibration for ${channelId}:`, error);
   }
 }
 
@@ -184,19 +184,19 @@ export async function setChannelVibration(
  */
 export async function testVibration(): Promise<void> {
   try {
-    if (!(window as any).Capacitor?.isNativePlatform?.()) {
-      console.log('🌐 Web platform - haptic feedback not available');
+    if (!Capacitor.isNativePlatform()) {
+      logger.info('notifications', '🌐 Web platform - haptic feedback not available');
       return;
     }
 
     // On native Android, vibration is handled by notification channels
     // This is a placeholder for device vibration test
-    console.log('📳 Haptic feedback would trigger on native device');
+    logger.info('notifications', '📳 Haptic feedback would trigger on native device');
     
     // You can send a test notification to trigger the channel's vibration
     await sendTestNotification('system', 'Vibration Test', 'Check if you felt the vibration pattern');
   } catch (error) {
-    console.warn('⚠️ Haptic test failed:', error);
+    logger.warn('notifications', '⚠️ Haptic test failed:', error);
   }
 }
 
@@ -205,10 +205,12 @@ export async function testVibration(): Promise<void> {
  */
 export async function getNotificationPermissionStatus(): Promise<'granted' | 'denied' | 'prompt'> {
   try {
-    if (!(window as any).Capacitor?.isNativePlatform?.()) {
+    if (!Capacitor.isNativePlatform()) {
       // On web, check if notifications API is available
       if ('Notification' in window) {
-        return Notification.permission as any;
+        const perm = Notification.permission;
+        if (perm === 'default') return 'prompt';
+        return perm;
       }
       return 'prompt';
     }
@@ -218,7 +220,7 @@ export async function getNotificationPermissionStatus(): Promise<'granted' | 'de
     if (result.display === 'denied') return 'denied';
     return 'prompt';
   } catch (error) {
-    console.error('❌ Failed to check notification permissions:', error);
+    logger.error('notifications', '❌ Failed to check notification permissions:', error);
     return 'prompt';
   }
 }
@@ -230,7 +232,7 @@ export async function getNotificationPermissionStatus(): Promise<'granted' | 'de
  */
 export async function requestNotificationPermissions(): Promise<boolean> {
   try {
-    if (!(window as any).Capacitor?.isNativePlatform?.()) {
+    if (!Capacitor.isNativePlatform()) {
       // On web, request Notification API permission
       if ('Notification' in window) {
         if (Notification.permission === 'granted') return true;
@@ -245,11 +247,11 @@ export async function requestNotificationPermissions(): Promise<boolean> {
     // Check Android API level — POST_NOTIFICATIONS is only needed on API 33+
     const { Device } = await import('@capacitor/device');
     const info = await Device.getInfo();
-    const apiLevel = (info as any).androidSDKVersion || 0;
+    const apiLevel = (info as unknown as Record<string, unknown>).androidSDKVersion as number || 0;
 
     if (apiLevel > 0 && apiLevel < 33) {
       // Android 12 and below: notifications are granted by default
-      console.log(`📱 Android API ${apiLevel} (< 33): notifications granted by default`);
+      logger.info('notifications', `📱 Android API ${apiLevel} (< 33): notifications granted by default`);
       return true;
     }
 
@@ -260,10 +262,10 @@ export async function requestNotificationPermissions(): Promise<boolean> {
     // Android 13+: need to request POST_NOTIFICATIONS at runtime
     const result = await LocalNotifications.requestPermissions();
     const granted = result.display === 'granted';
-    console.log(`${granted ? '✅' : '❌'} Notification permission: ${result.display}`);
+    logger.info('notifications', `${granted ? '✅' : '❌'} Notification permission: ${result.display}`);
     return granted;
   } catch (error) {
-    console.error('❌ Failed to request notification permissions:', error);
+    logger.error('notifications', '❌ Failed to request notification permissions:', error);
     return false;
   }
 }
@@ -274,14 +276,14 @@ export async function requestNotificationPermissions(): Promise<boolean> {
  */
 export async function configureDNDBypass(channelIds: string[]): Promise<void> {
   try {
-    if (!(window as any).Capacitor?.isNativePlatform?.()) return;
+    if (!Capacitor.isNativePlatform()) return;
 
     for (const channelId of channelIds) {
       await updateNotificationChannel(channelId, { bypassDnd: true });
     }
-    console.log(`✅ Configured DND bypass for channels: ${channelIds.join(', ')}`);
+    logger.info('notifications', `✅ Configured DND bypass for channels: ${channelIds.join(', ')}`);
   } catch (error) {
-    console.error('❌ Failed to configure DND bypass:', error);
+    logger.error('notifications', '❌ Failed to configure DND bypass:', error);
   }
 }
 
@@ -292,9 +294,9 @@ export async function resetNotificationChannels(): Promise<void> {
   try {
     // Recreate all channels with default settings
     await initializeNotificationChannels();
-    console.log('✅ Notification channels reset to defaults');
+    logger.info('notifications', '✅ Notification channels reset to defaults');
   } catch (error) {
-    console.error('❌ Failed to reset notification channels:', error);
+    logger.error('notifications', '❌ Failed to reset notification channels:', error);
   }
 }
 
@@ -316,9 +318,9 @@ export async function sendTestNotification(channelId: string, title: string = 'T
           },
         ],
       });
-      console.log(`✅ Test notification scheduled for channel: ${channelId}`);
+      logger.info('notifications', `✅ Test notification scheduled for channel: ${channelId}`);
     }
   } catch (error) {
-    console.error('❌ Failed to send test notification:', error);
+    logger.error('notifications', '❌ Failed to send test notification:', error);
   }
 }

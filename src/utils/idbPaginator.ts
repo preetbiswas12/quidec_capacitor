@@ -77,7 +77,7 @@ class IndexedDBPaginator {
     conversationId: string,
     pageNumber: number = 1,
     pageSize?: number
-  ): Promise<PageResult<any>> {
+  ): Promise<PageResult<Record<string, unknown>>> {
     if (!this.db) {
       return { items: [], hasMore: false, cursor: { direction: 'forward' }, pageNumber, pageSize: 0 };
     }
@@ -96,7 +96,7 @@ class IndexedDBPaginator {
       return new Promise((resolve) => {
         countRequest.onsuccess = () => {
           const totalCount = countRequest.result;
-          const items: any[] = [];
+      const items: Record<string, unknown>[] = [];
           let skipped = 0;
           let lastKey: IDBValidKey | undefined;
           let lastTimestamp: number | undefined;
@@ -174,7 +174,7 @@ class IndexedDBPaginator {
     conversationId: string,
     beforeTimestamp: number,
     pageSize?: number
-  ): Promise<PageResult<any>> {
+  ): Promise<PageResult<Record<string, unknown>>> {
     if (!this.db) {
       return { items: [], hasMore: false, cursor: { direction: 'backward' }, pageNumber: 0, pageSize: 0 };
     }
@@ -191,7 +191,7 @@ class IndexedDBPaginator {
         [conversationId, beforeTimestamp - 1]
       );
 
-      const items: any[] = [];
+      const items: Record<string, unknown>[] = [];
       let lastKey: IDBValidKey | undefined;
       let lastTimestamp: number | undefined;
 
@@ -266,7 +266,7 @@ class IndexedDBPaginator {
   /**
    * Add messages to database
    */
-  async addMessages(messages: any[]): Promise<void> {
+  async addMessages(messages: Record<string, unknown>[]): Promise<void> {
     if (!this.db) return;
 
     try {
@@ -359,7 +359,7 @@ class IndexedDBPaginator {
   /**
    * Get pagination stats
    */
-  async getStats(): Promise<any> {
+  async getStats(): Promise<{ status?: string; totalMessages?: number; pageSizeDefault?: number; pageSizeLimit?: number; maxMessages?: number; error?: string }> {
     if (!this.db) return { status: 'not_connected' };
 
     try {

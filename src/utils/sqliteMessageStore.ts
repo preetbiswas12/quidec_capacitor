@@ -52,7 +52,8 @@ export interface StoredMessage {
 
 const DB_FILENAME = 'qchat_messages.db';
 const SALT_KEY = 'quidec_sqlite_salt';
-const DB_DIR = Directory.Documents;
+// App-private storage: invisible to other apps and file managers
+const DB_DIR = Directory.Data;
 
 // ─── Encryption ──────────────────────────────────────────────────────────────
 
@@ -175,10 +176,10 @@ async function initDatabase(userUid: string): Promise<Database> {
       uint8 = base64ToBytes(data);
     } else if (data instanceof ArrayBuffer) {
       uint8 = new Uint8Array(data);
-    } else if (data && typeof (data as any).arrayBuffer === 'function') {
-      uint8 = new Uint8Array(await (data as Blob).arrayBuffer());
+    } else if (data instanceof Blob) {
+      uint8 = new Uint8Array(await data.arrayBuffer());
     } else {
-      uint8 = new Uint8Array(data as any);
+      uint8 = new Uint8Array(data as Uint8Array);
     }
     db = new SQL.Database(uint8);
     logger.info('sqliteStore', 'Database loaded from filesystem');
@@ -214,6 +215,21 @@ async function initDatabase(userUid: string): Promise<Database> {
     CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
     CREATE INDEX IF NOT EXISTS idx_messages_chatId_timestamp ON messages(chatId, timestamp);
     CREATE INDEX IF NOT EXISTS idx_messages_isStarred ON messages(isStarred);
+
+    CREATE TABLE IF NOT EXISTS call_history (
+      id TEXT PRIMARY KEY,
+      contactId TEXT NOT NULL,
+      contactName TEXT NOT NULL,
+      contactAvatar TEXT,
+      type TEXT NOT NULL DEFAULT 'voice',
+      direction TEXT NOT NULL,
+      duration INTEGER DEFAULT 0,
+      timestamp INTEGER NOT NULL,
+      createdAt INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_call_history_contact ON call_history(contactId);
+    CREATE INDEX IF NOT EXISTS idx_call_history_timestamp ON call_history(timestamp);
   `);
 
   currentUid = userUid;
@@ -260,7 +276,7 @@ async function rowToMessage(row: (string | number | null)[], userUid?: string): 
     try {
       content = await decryptContent(userUid, encryptedContent);
     } catch (err) {
-      console.warn('[sqlite] Failed to decrypt message, falling back to plaintext:', err);
+      logger.warn('sqlite', `Failed to decrypt message, falling back to plaintext: ${err}`);
     }
   }
   return {
@@ -284,7 +300,7 @@ async function rowToMessage(row: (string | number | null)[], userUid?: string): 
   };
 }
 
-function messageToRow(msg: StoredMessage, encryptedContent: string): any[] {
+function messageToRow(msg: StoredMessage, encryptedContent: string): (string | number | null)[] {
   return [
     msg.id,
     msg.chatId,
@@ -444,6 +460,13 @@ export async function deleteMessageById(_userUid: string, _chatId: string, messa
   schedulePersist();
 }
 
+export async function softDeleteMessage(userUid: string, chatId: string, messageId: string): Promise<void> {
+  if (!db) return;
+  const d = await initDatabase(userUid);
+  d.run(`UPDATE messages SET content = '[Deleted]', type = 'system' WHERE id = ? AND chatId = ?`, [messageId, chatId]);
+  schedulePersist();
+}
+
 export async function getStarredMessages(userUid: string): Promise<StoredMessage[]> {
   const d = await initDatabase(userUid);
   const results = d.exec(
@@ -490,7 +513,7 @@ export async function migrateOldEncryptionData(): Promise<void> {
     const migrated = localStorage.getItem(ENCRYPTION_MIGRATION_KEY);
     if (migrated === '3') return;
 
-    console.log('🔄 Running one-time encryption migration (v1→v2)...');
+    logger.info('sqlite', 'Running one-time encryption migration (v1→v2)...');
 
     // 1. Delete the old SQLite database file
     try {
@@ -499,7 +522,7 @@ export async function migrateOldEncryptionData(): Promise<void> {
         directory: DB_DIR,
       });
     } catch (err) {
-      console.warn('[sqlite] Could not delete old SQLite database during migration:', err);
+      logger.warn('sqlite', `Could not delete old SQLite database during migration: ${err}`);
     }
 
     // 2. Reset in-memory DB so initDatabase creates a fresh one
@@ -517,7 +540,7 @@ export async function migrateOldEncryptionData(): Promise<void> {
       await Preferences.set({ key: 'encryption_last_rotation_v1', value: String(Date.now()) });
       await Preferences.remove({ key: SALT_KEY });
     } catch (err) {
-      console.warn('[sqlite] Failed to reset encryption Preferences during migration:', err);
+      logger.warn('sqlite', `Failed to reset encryption Preferences during migration: ${err}`);
     }
 
     // 4. Clear conversation key cache (from old device-salt derivation)
@@ -525,14 +548,14 @@ export async function migrateOldEncryptionData(): Promise<void> {
       const { clearConversationKeyCache } = await import('./encryption');
       clearConversationKeyCache();
     } catch (err) {
-      console.warn('[sqlite] Failed to clear conversation key cache during migration:', err);
+      logger.warn('sqlite', `Failed to clear conversation key cache during migration: ${err}`);
     }
 
     // 5. Mark migration complete
     localStorage.setItem(ENCRYPTION_MIGRATION_KEY, '3');
-    console.log('✅ Encryption migration complete — old data cleared');
+    logger.info('sqlite', 'Encryption migration complete — old data cleared');
   } catch (err) {
-    console.warn('⚠️ Encryption migration failed:', err);
+    logger.warn('sqlite', `Encryption migration failed: ${err}`);
     // Mark as done anyway to avoid repeated failures
     localStorage.setItem(ENCRYPTION_MIGRATION_KEY, '3');
   }
@@ -546,5 +569,73 @@ export async function updateMessageReactions(
 ): Promise<void> {
   if (!db) return;
   db.run(`UPDATE messages SET reactions = ? WHERE id = ?`, [JSON.stringify(reactions), messageId]);
+  schedulePersist();
+}
+
+// ─── Call History (Local-Only) ─────────────────────────────────────────────
+
+export interface StoredCallRecord {
+  id: string;
+  contactId: string;
+  contactName: string;
+  contactAvatar?: string;
+  type: 'voice' | 'video';
+  direction: 'incoming' | 'outgoing' | 'missed';
+  duration: number;
+  timestamp: number;
+}
+
+export async function saveCallRecord(record: StoredCallRecord): Promise<void> {
+  if (!db) return;
+  db.run(
+    `INSERT OR REPLACE INTO call_history (id, contactId, contactName, contactAvatar, type, direction, duration, timestamp, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      record.id,
+      record.contactId,
+      record.contactName,
+      record.contactAvatar || null,
+      record.type,
+      record.direction,
+      record.duration || 0,
+      record.timestamp,
+      Date.now(),
+    ]
+  );
+  schedulePersist();
+}
+
+export async function getCallHistory(limitCount: number = 50): Promise<StoredCallRecord[]> {
+  if (!db) return [];
+  const results = db.exec(
+    `SELECT id, contactId, contactName, contactAvatar, type, direction, duration, timestamp
+     FROM call_history
+     ORDER BY timestamp DESC
+     LIMIT ?`,
+    [limitCount]
+  );
+  if (results.length === 0) return [];
+  const rows = results[0].values;
+  return rows.map((row) => ({
+    id: row[0] as string,
+    contactId: row[1] as string,
+    contactName: row[2] as string,
+    contactAvatar: row[3] as string || undefined,
+    type: row[4] as 'voice' | 'video',
+    direction: row[5] as 'incoming' | 'outgoing' | 'missed',
+    duration: row[6] as number,
+    timestamp: row[7] as number,
+  }));
+}
+
+export async function deleteCallRecord(callId: string): Promise<void> {
+  if (!db) return;
+  db.run(`DELETE FROM call_history WHERE id = ?`, [callId]);
+  schedulePersist();
+}
+
+export async function clearCallHistory(): Promise<void> {
+  if (!db) return;
+  db.run(`DELETE FROM call_history`);
   schedulePersist();
 }

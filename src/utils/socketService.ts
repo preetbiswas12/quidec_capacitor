@@ -1,7 +1,9 @@
 import { io, Socket } from 'socket.io-client';
 import logger from './logger';
 
-const SOCKET_URL = import.meta.env.VITE_SERVER_URL || 'ws://localhost:3000';
+// Derive WebSocket URL from the HTTP server URL (https:// → wss://)
+const SERVER_BASE = import.meta.env.VITE_SERVER_URL || 'http://localhost:3000';
+const SOCKET_URL = SERVER_BASE.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
 
 export interface SocketServiceConfig {
   token: string;
@@ -12,7 +14,8 @@ export interface SocketServiceConfig {
 
 class SocketService {
   private socket: Socket | null = null;
-  private listeners: Map<string, Set<Function>> = new Map();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- socket transport is inherently untyped
+  private listeners: Map<string, Set<(...args: any[]) => void>> = new Map();
   private _connected = false;
   private _reconnectAttempts = 0;
   private maxReconnectAttempts = 10;
@@ -68,7 +71,7 @@ class SocketService {
     // Re-register all stored listeners
     this.listeners.forEach((callbacks, event) => {
       for (const cb of callbacks) {
-        this.socket!.on(event, cb as any);
+        this.socket!.on(event, (...args: unknown[]) => cb(...args));
       }
     });
 
@@ -91,7 +94,7 @@ class SocketService {
   /**
    * Emit an event to the server.
    */
-  emit(event: string, data?: any) {
+  emit(event: string, data?: unknown) {
     if (!this.socket?.connected) {
       logger.warn('SocketService', `Cannot emit '${event}': not connected`);
       return;
@@ -103,27 +106,36 @@ class SocketService {
    * Register a listener for a server event.
    * Returns an unsubscribe function.
    */
-  on(event: string, callback: (...args: any[]) => void): () => void {
+  on(event: string, callback: (...args: unknown[]) => void): () => void {
     if (!this.listeners.has(event)) {
       this.listeners.set(event, new Set());
     }
     this.listeners.get(event)!.add(callback);
 
     // Also register with socket if connected
-    this.socket?.on(event, callback);
+    this.socket?.on(event, callback as (...a: unknown[]) => void);
 
     return () => {
       this.listeners.get(event)?.delete(callback);
-      this.socket?.off(event, callback);
+      this.socket?.off(event, callback as (...a: unknown[]) => void);
     };
+  }
+
+  /**
+   * Type-safe listener registration for a server event.
+   * Wraps the untyped socket.on with a typed callback.
+   * Returns an unsubscribe function.
+   */
+  onEvent<T>(event: string, callback: (data: T) => void): () => void {
+    return this.on(event, (args: unknown) => callback(args as T));
   }
 
   /**
    * Remove a specific listener.
    */
-  off(event: string, callback: Function) {
+  off(event: string, callback: (...args: unknown[]) => void) {
     this.listeners.get(event)?.delete(callback);
-    this.socket?.off(event, callback);
+    this.socket?.off(event, callback as (...a: unknown[]) => void);
   }
 
   /**
@@ -137,7 +149,7 @@ class SocketService {
   /**
    * Send a typed emit with callback (one-time response).
    */
-  request(event: string, data?: any, timeout = 10_000): Promise<any> {
+  request(event: string, data?: unknown, timeout = 10_000): Promise<unknown> {
     return new Promise((resolve, reject) => {
       if (!this.socket?.connected) {
         reject(new Error('Not connected'));
@@ -148,7 +160,7 @@ class SocketService {
         reject(new Error(`Request '${event}' timed out (${timeout}ms)`));
       }, timeout);
 
-      this.socket.emit(event, data, (response: any) => {
+      this.socket.emit(event, data, (response: unknown) => {
         clearTimeout(timer);
         resolve(response);
       });
@@ -158,8 +170,8 @@ class SocketService {
   /**
    * Register a binary event listener (for media chunks).
    */
-  onBinary(event: string, callback: (data: any) => void): () => void {
-    return this.on(event, callback);
+  onBinary(event: string, callback: (data: ArrayBuffer | Blob | Buffer) => void): () => void {
+    return this.on(event, (args: unknown) => callback(args as ArrayBuffer | Blob | Buffer));
   }
 
   /**

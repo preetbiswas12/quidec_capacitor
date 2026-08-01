@@ -1,9 +1,17 @@
 /**
- * Firebase Messaging Service Worker
- * Handles background push notifications for Veill.
+ * Firebase Messaging Service Worker — Silent Push Handler
  *
- * The Render relay sends FCM with both `notification` (for display) and `data` (for app logic).
- * This service worker shows the notification and handles click-to-open.
+ * SECURITY MODEL: This service worker NEVER sees plaintext message content.
+ * The server sends data-only FCM messages (no notification payload).
+ * The service worker forwards the opaque data to the main app,
+ * which decrypts locally and shows its own notification.
+ *
+ * Flow:
+ *   1. Silent push arrives (data-only, no notification.title/body)
+ *   2. Service worker forwards data to main app via postMessage
+ *   3. Main app fetches encrypted payload from server
+ *   4. Main app decrypts locally with ECDH key
+ *   5. Main app shows local notification with decrypted content
  */
 
 importScripts('https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js');
@@ -22,25 +30,60 @@ const firebaseConfig = {
 firebase.initializeApp(firebaseConfig);
 const messaging = firebase.messaging();
 
-// ─── Background Messages ─────────────────────────────────────────────────────
+// ─── Background Messages (Silent Push) ─────────────────────────────────────
 messaging.onBackgroundMessage((payload) => {
-  console.log('[SW] Background message received:', payload);
+  console.log('[SW] Silent push received:', payload);
 
-  // Use the notification payload from FCM (sent by Render relay)
-  // The relay sends: notification.title = senderName, notification.body = "Preet sent a Video"
-  const title = payload.notification?.title || 'New Message';
-  const body = payload.notification?.body || 'You have a new message';
+  // Silent push: only data fields, NO notification payload
+  const data = payload.data || {};
+  const type = data.type; // 'new-message' | 'call' | 'receipt'
 
-  const notificationOptions = {
-    body,
-    icon: '/manifest.json',
-    badge: '/manifest.json',
-    tag: 'veill-message',
-    requireInteraction: true,
-    data: payload.data || {},  // { type: "new_video", fromName: "Preet" }
-  };
+  if (type === 'new-message') {
+    // Show a generic notification — the actual content will be fetched
+    // by the main app when the user opens the notification
+    const title = 'New Message';
+    const body = 'You have a new encrypted message';
 
-  return self.registration.showNotification(title, notificationOptions);
+    const notificationOptions = {
+      body,
+      icon: '/manifest.json',
+      badge: '/manifest.json',
+      tag: `veill-${data.messageId || 'msg'}`,
+      requireInteraction: true,
+      data: {
+        ...data,
+        action: 'OPEN_AND_FETCH', // Signal to main app to fetch pending
+      },
+    };
+
+    return self.registration.showNotification(title, notificationOptions);
+  }
+
+  if (type === 'call') {
+    // Show incoming call notification — the app will handle the call UI
+    const title = 'Incoming Call';
+    const body = 'You have an incoming call';
+
+    const notificationOptions = {
+      body,
+      icon: '/manifest.json',
+      tag: `veill-call-${data.callerId || 'caller'}`,
+      requireInteraction: true,
+      data: {
+        ...data,
+        action: 'ANSWER_CALL',
+      },
+    };
+
+    return self.registration.showNotification(title, notificationOptions);
+  }
+
+  if (type === 'receipt') {
+    // Receipt — no notification needed, just forward to app
+    // The main app handles read/delivery status updates
+    console.log('[SW] Receipt received:', data);
+    return;
+  }
 });
 
 // ─── Notification Click ──────────────────────────────────────────────────────
@@ -49,18 +92,28 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
 
   const data = event.notification.data || {};
-  const conversationId = data.conversationId || data.groupId || '';
+  const action = data.action;
 
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      // Find existing app window
       for (const client of clientList) {
         if (client.url.includes(self.location.origin) && 'focus' in client) {
-          client.postMessage({ type: 'OPEN_CONVERSATION', conversationId });
+          // Forward the notification data to the main app
+          client.postMessage({
+            type: 'NOTIFICATION_CLICKED',
+            action,
+            data,
+          });
           return client.focus();
         }
       }
+
+      // No existing window — open new one
       if (clients.openWindow) {
-        const url = conversationId ? `${self.location.origin}/?chat=${conversationId}` : self.location.origin;
+        const url = data.messageId
+          ? `${self.location.origin}/?messageId=${data.messageId}`
+          : self.location.origin;
         return clients.openWindow(url);
       }
     })

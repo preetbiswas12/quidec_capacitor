@@ -132,7 +132,7 @@ export function startTransaction(
   _operation: string = 'http.client'
 ): { finish: () => void } | null {
   try {
-    const tx = Sentry.startSpan({ name, op: _operation }, () => {});
+    const _tx = Sentry.startSpan({ name, op: _operation }, () => {});
     return {
       finish: () => {
         logger.debug('errorMonitoring', `Transaction finished: ${name}`);

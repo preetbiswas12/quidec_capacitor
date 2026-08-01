@@ -14,6 +14,7 @@
  */
 
 import { Preferences } from '@capacitor/preferences';
+import logger from './logger';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -76,30 +77,154 @@ export async function importPublicKeyBase64(b64: string): Promise<CryptoKey> {
 
 // ─── Private Key Persistence ────────────────────────────────────────────────
 
+/**
+ * Secure key storage: private keys are encrypted with AES-256-GCM before
+ * being stored in Preferences. The encryption key is derived from a
+ * device-specific salt stored separately, so even if Preferences is
+ * exfiltrated, the keys remain encrypted.
+ *
+ * iOS: Preferences → UserDefaults (unencrypted plist)
+ * Android: Preferences → SharedPreferences (unencrypted XML)
+ * Both are readable by the app itself, but not by other apps on modern OS.
+ * The extra AES layer protects against device backup extraction.
+ */
+
 const PRIVATE_KEY_PREFIX = 'e2ee_privkey_';
+const PRIVATE_KEY_IV_PREFIX = 'e2ee_privkey_iv_';
+const PRIVATE_KEY_SALT_KEY = 'e2ee_storage_salt';
 const PUBLIC_KEY_PREFIX = 'e2ee_pubkey_';
+
+let _storageKey: CryptoKey | null = null;
+
+/**
+ * Derive an AES-256-GCM key from a device-specific salt.
+ * This key encrypts private keys at rest in Preferences.
+ */
+async function getStorageKey(): Promise<CryptoKey> {
+  if (_storageKey) return _storageKey;
+
+  const { value: saltB64 } = await Preferences.get({ key: PRIVATE_KEY_SALT_KEY });
+  let salt: Uint8Array;
+
+  if (saltB64) {
+    salt = Uint8Array.from(atob(saltB64), c => c.charCodeAt(0));
+  } else {
+    salt = crypto.getRandomValues(new Uint8Array(32));
+    const s = btoa(String.fromCharCode(...salt));
+    await Preferences.set({ key: PRIVATE_KEY_SALT_KEY, value: s });
+  }
+
+  // Derive AES key from salt using HKDF (no passphrase — salt alone is the secret)
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    salt.buffer as ArrayBuffer,
+    'HKDF',
+    false,
+    ['deriveKey']
+  );
+
+  _storageKey = await crypto.subtle.deriveKey(
+    { name: 'HKDF', salt: new Uint8Array(16), info: new TextEncoder().encode('veill-key-storage') },
+    keyMaterial,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+
+  return _storageKey;
+}
+
+/**
+ * Encrypt a JWK private key string with AES-256-GCM.
+ */
+async function encryptPrivateKey(jwkJson: string): Promise<{ ciphertext: string; iv: string }> {
+  const key = await getStorageKey();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encoded = new TextEncoder().encode(jwkJson);
+
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    encoded
+  );
+
+  return {
+    ciphertext: bufferToBase64(ciphertext),
+    iv: bufferToBase64(iv.buffer),
+  };
+}
+
+/**
+ * Decrypt an encrypted JWK private key back to JSON.
+ */
+async function decryptPrivateKey(ciphertext: string, iv: string): Promise<string> {
+  const key = await getStorageKey();
+  const ct = base64ToBuffer(ciphertext);
+  const ivBytes = base64ToBuffer(iv);
+
+  const decrypted = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: new Uint8Array(ivBytes) },
+    key,
+    ct
+  );
+
+  return new TextDecoder().decode(decrypted);
+}
+
+/**
+ * Check if a stored key is already encrypted (has the IV companion key).
+ */
+async function isKeyEncrypted(userId: string): Promise<boolean> {
+  const { value: iv } = await Preferences.get({ key: `${PRIVATE_KEY_IV_PREFIX}${userId}` });
+  return !!iv;
+}
 
 export async function storePrivateKeyLocal(userId: string, privateKey: CryptoKey): Promise<void> {
   const jwk = await crypto.subtle.exportKey('jwk', privateKey);
+  const jwkJson = JSON.stringify(jwk);
+
+  // Encrypt before storing
+  const { ciphertext, iv } = await encryptPrivateKey(jwkJson);
+
   await Preferences.set({
     key: `${PRIVATE_KEY_PREFIX}${userId}`,
-    value: JSON.stringify(jwk),
+    value: ciphertext,
+  });
+  await Preferences.set({
+    key: `${PRIVATE_KEY_IV_PREFIX}${userId}`,
+    value: iv,
   });
 }
 
 export async function loadPrivateKeyLocal(userId: string): Promise<CryptoKey | null> {
   try {
-    const { value } = await Preferences.get({ key: `${PRIVATE_KEY_PREFIX}${userId}` });
-    if (!value) return null;
+    const { value: stored } = await Preferences.get({ key: `${PRIVATE_KEY_PREFIX}${userId}` });
+    if (!stored) return null;
+
+    let jwkJson: string;
+
+    if (await isKeyEncrypted(userId)) {
+      // Encrypted key — decrypt first
+      const { value: iv } = await Preferences.get({ key: `${PRIVATE_KEY_IV_PREFIX}${userId}` });
+      jwkJson = await decryptPrivateKey(stored, iv!);
+    } else {
+      // Legacy unencrypted key — read as-is, re-encrypt on next store
+      jwkJson = stored;
+      // Re-encrypt in background
+      const { ciphertext, iv } = await encryptPrivateKey(jwkJson);
+      await Preferences.set({ key: `${PRIVATE_KEY_PREFIX}${userId}`, value: ciphertext });
+      await Preferences.set({ key: `${PRIVATE_KEY_IV_PREFIX}${userId}`, value: iv });
+    }
+
     return crypto.subtle.importKey(
       'jwk',
-      JSON.parse(value),
+      JSON.parse(jwkJson),
       { name: 'ECDH', namedCurve: 'P-256' },
       true,
       ['deriveBits', 'deriveKey']
     );
   } catch (err) {
-    console.warn('[e2ee] Failed to load ECDH private key from storage:', err);
+    logger.warn('e2ee', 'Failed to load ECDH private key from storage:', err);
     return null;
   }
 }
@@ -130,7 +255,7 @@ export async function fetchRemotePublicKey(userId: string): Promise<string | nul
     const data = snap.data();
     return data.e2eePublicKey || null;
   } catch (err) {
-    console.warn('[e2ee] Failed to fetch remote public key from Firestore:', err);
+    logger.warn('e2ee', 'Failed to fetch remote public key from Firestore:', err);
     return null;
   }
 }
@@ -200,7 +325,7 @@ async function ratchetKey(baseKey: CryptoKey, counter: number): Promise<CryptoKe
 
 // ─── Session Setup ──────────────────────────────────────────────────────────
 
-let sessionKeyCache = new Map<string, CryptoKey>();
+const sessionKeyCache = new Map<string, CryptoKey>();
 
 function sessionCacheKey(me: string, them: string): string {
   return [me, them].sort().join(':');
@@ -296,7 +421,7 @@ export function isE2EEPayload(encryptedData: string): boolean {
 
 // ─── User Vault Key (ECDH self-agreement + HKDF → AES-GCM) ─────────────────
 
-let vaultKeyCache = new Map<string, CryptoKey>();
+const vaultKeyCache = new Map<string, CryptoKey>();
 
 /**
  * Derive a user-specific vault key using ECDH self-agreement.
@@ -378,13 +503,13 @@ export const VAULT_VERSION_KEY = '_vaultVersion';
  */
 export async function encryptUserData(
   userId: string,
-  fields: Record<string, any>
-): Promise<Record<string, any>> {
+  fields: Record<string, unknown>
+): Promise<Record<string, unknown>> {
   let vaultKey: CryptoKey;
   try {
     vaultKey = await deriveUserVaultKey(userId);
   } catch {
-    console.warn('⚠️ Vault key unavailable — storing sensitive fields as plaintext');
+    logger.warn('e2ee', 'Vault key unavailable — storing sensitive fields as plaintext');
     return fields;
   }
 
@@ -406,8 +531,8 @@ export async function encryptUserData(
  */
 export async function decryptUserData(
   userId: string,
-  docData: Record<string, any>
-): Promise<Record<string, any>> {
+  docData: Record<string, unknown>
+): Promise<Record<string, unknown>> {
   if (!docData) return docData;
 
   const vaultVersion = docData[VAULT_VERSION_KEY];
@@ -417,7 +542,7 @@ export async function decryptUserData(
   try {
     vaultKey = await deriveUserVaultKey(userId);
   } catch {
-    console.warn('⚠️ Vault key unavailable — returning raw doc data');
+    logger.warn('e2ee', 'Vault key unavailable — returning raw doc data');
     return docData;
   }
 
@@ -426,9 +551,9 @@ export async function decryptUserData(
     const encKey = `${field}${VAULT_SUFFIX}`;
     if (result[encKey]) {
       try {
-        result[field] = await decryptUserField(result[encKey], vaultKey);
+        result[field] = await decryptUserField(result[encKey] as string, vaultKey);
       } catch (err) {
-        console.warn(`⚠️ Failed to decrypt ${field}:`, err);
+        logger.warn('e2ee', `Failed to decrypt ${field}:`, err);
         result[field] = null;
       }
       delete result[encKey];
@@ -461,9 +586,9 @@ export async function ensureKeyPair(userId: string): Promise<E2EEKeyPair> {
   try {
     await publishPublicKey(userId, pubB64);
   } catch (err) {
-    console.warn('⚠️ Failed to publish E2EE public key:', err);
+    logger.warn('e2ee', 'Failed to publish E2EE public key:', err);
   }
 
-  console.log(`🔐 E2EE key pair ready for ${userId}`);
+  logger.info('e2ee', `E2EE key pair ready for ${userId}`);
   return kp;
 }

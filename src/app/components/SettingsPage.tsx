@@ -7,9 +7,9 @@ import {
   ChevronRight, Star, Download, Globe, Smartphone, ArrowLeft,
   Edit3, Check, Mail, Eye, Trash2, AlertTriangle,
   Database, HardDrive, Volume2, VolumeX, Moon, Sun, Monitor, AtSign, Copy, Camera, X,
-  Shield, Phone, LogOut as LogOutIcon,
+  Shield, Phone,
 } from 'lucide-react';
-import { useApp } from '../context/AppContext';
+import { useApp, type AppSettings, type Message } from '../context/AppContext';
 import Avatar from './Avatar';
 import SecurityActionModal from './SecurityActionModal';
 import services from '../../utils/firebaseServices';
@@ -19,13 +19,10 @@ import {
   getPrivacySettings,
   updatePrivacySettings,
   getAccountSecuritySettings,
-  updateAccountSecuritySettings,
-  setTypingIndicator,
   setDisappearingMessages,
   blockUser,
   unblockUser,
   getBlockList,
-  isUserBlocked,
   type PrivacySettings,
   type AccountSecuritySettings,
 } from '../../utils/privacySettingsManager';
@@ -39,12 +36,11 @@ import {
 } from '../../utils/linkedDevicesManager';
 import { 
   updateNotificationChannel, 
-  initializeNotificationChannels,
-  getNotificationPermissionStatus,
-  requestNotificationPermissions
 } from '../../utils/notificationSettingsManager';
 import { rotateKeyVersion } from '../../utils/encryption';
-import { updatePassword, updateEmail, reauthenticateWithCredential, EmailAuthProvider } from 'firebase/auth';
+import { updatePassword, reauthenticateWithCredential, EmailAuthProvider } from 'firebase/auth';
+import { createBackup, listBackups, readBackupFile, restoreBackup, deleteBackup, type BackupInfo } from '../../utils/backupService';
+import logger from '../../utils/logger';
 
 type SubPage =
   | null
@@ -65,14 +61,12 @@ interface SettingsPageProps {
 
 export default function SettingsPage({ onSubPageChange, forcedSubPage }: SettingsPageProps = {}) {
   const navigate = useNavigate();
-  const { currentUser, updateCurrentUser, updateUserEmail, logout, settings, updateSettings, clearAllChats, chats, starredMessages, contacts, setActiveChatId } = useApp();
+  const { currentUser, updateCurrentUser, logout, settings, updateSettings, clearAllChats, chats, starredMessages, contacts, setActiveChatId } = useApp();
 
-  if (!currentUser) return null;
-
-  // ─── State ────────────────────────────────────────────────────────────────
+  // ─── State (must be before any early returns per Rules of Hooks) ─────────
   const [localSubPage, setLocalSubPage] = useState<SubPage>(null);
-  const [editName, setEditName] = useState(currentUser.name);
-  const [editAbout, setEditAbout] = useState(currentUser.about);
+  const [editName, setEditName] = useState(currentUser?.name ?? '');
+  const [editAbout, setEditAbout] = useState(currentUser?.about ?? '');
   const [editingName, setEditingName] = useState(false);
   const [editingAbout, setEditingAbout] = useState(false);
   const [idCopied, setIdCopied] = useState(false);
@@ -80,7 +74,7 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
 
   // Settings & Security State
   const [privacySettings, setPrivacySettings] = useState<PrivacySettings | null>(null);
-  const [securitySettings, setSecuritySettings] = useState<AccountSecuritySettings | null>(null);
+  const [_securitySettings, setSecuritySettings] = useState<AccountSecuritySettings | null>(null);
   const [deviceSessions, setDeviceSessions] = useState<DeviceSession[]>([]);
   const [currentDeviceId, setCurrentDeviceId] = useState<string>('');
 
@@ -107,7 +101,7 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [newEmail, setNewEmail] = useState(currentUser.email || '');
+  const [newEmail, setNewEmail] = useState(currentUser?.email || '');
   const [blockUserId, setBlockUserId] = useState('');
   const [blockList, setBlockList] = useState<string[]>([]);
 
@@ -120,22 +114,26 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
   const [storageUsed, setStorageUsed] = useState<number>(0);
   const [storageTotal, setStorageTotal] = useState<number>(0);
   const [chatStorage, setChatStorage] = useState<Array<{ chatId: string; name: string; messageCount: number; sizeBytes: number }>>([]);
+  const [backups, setBackups] = useState<BackupInfo[]>([]);
+  const [backupPassword, setBackupPassword] = useState('');
+  const [backupInProgress, setBackupInProgress] = useState(false);
+  const [restoreInProgress, setRestoreInProgress] = useState(false);
 
-  // ─── Effects ────────────────────────────────────────────────────────────────
+  // ─── Effects (must be before any early returns per Rules of Hooks) ─────────
   useEffect(() => {
     if (!currentUser) return;
 
     // Load privacy settings
-    getPrivacySettings(currentUser.userId).then(setPrivacySettings).catch(console.error);
+    getPrivacySettings(currentUser.userId).then(setPrivacySettings).catch((err) => logger.error('settings', 'Failed to load privacy settings', err));
 
     // Load security settings
-    getAccountSecuritySettings(currentUser.userId).then(setSecuritySettings).catch(console.error);
+    getAccountSecuritySettings(currentUser.userId).then(setSecuritySettings).catch((err) => logger.error('settings', 'Failed to load security settings', err));
 
     // Load current device ID
-    getCurrentDevice().then(device => setCurrentDeviceId(device.id)).catch(console.error);
+    getCurrentDevice().then(device => setCurrentDeviceId(device.id)).catch((err) => logger.error('settings', 'Failed to load current device', err));
 
     // Load device sessions
-    getDeviceSessions(currentUser.userId).then(setDeviceSessions).catch(console.error);
+    getDeviceSessions(currentUser.userId).then(setDeviceSessions).catch((err) => logger.error('settings', 'Failed to load device sessions', err));
 
     // Listen to device sessions in real-time
     const unsubscribe = listenToDeviceSessions(currentUser.userId, (sessions: DeviceSession[]) => {
@@ -143,10 +141,49 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
     });
 
     // Load block list
-    getBlockList(currentUser.userId).then(setBlockList).catch(console.error);
+    getBlockList(currentUser.userId).then(setBlockList).catch((err) => logger.error('settings', 'Failed to load block list', err));
 
     return unsubscribe;
   }, [currentUser]);
+
+  // If parent controls subpage (via forcedSubPage), use that; otherwise use local state
+  const subPage: SubPage = (forcedSubPage as SubPage) ?? localSubPage;
+
+  // ─── Load Storage Stats ─────────────────────────────────────────────────────
+  useEffect(() => {
+    if (subPage !== 'storage' || !currentUser) return;
+    const loadStorage = async () => {
+      try {
+        if (navigator.storage && navigator.storage.estimate) {
+          const est = await navigator.storage.estimate();
+          setStorageUsed(est.usage || 0);
+          setStorageTotal(est.quota || 0);
+        }
+        const { listLocalChatIds, loadMessages } = await import('../../utils/sqliteMessageStore');
+        const chatIds = await listLocalChatIds();
+        const chatStats: Array<{ chatId: string; name: string; messageCount: number; sizeBytes: number }> = [];
+        for (const cid of chatIds) {
+          try {
+            const msgs = await loadMessages(currentUser.userId, cid);
+            const sizeBytes = msgs.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
+            const chat = chats.find(c => c.id === cid);
+            const contact = chat ? contacts.find(ct => ct.id === chat.contactId) : null;
+            chatStats.push({ chatId: cid, name: contact?.name || cid, messageCount: msgs.length, sizeBytes });
+          } catch { /* skip failed chats */ }
+        }
+        chatStats.sort((a, b) => b.sizeBytes - a.sizeBytes);
+        setChatStorage(chatStats);
+        // Load existing backups
+        const existingBackups = await listBackups();
+        setBackups(existingBackups);
+      } catch (err) {
+        logger.warn('settings', 'Failed to load storage stats:', err);
+      }
+    };
+    loadStorage();
+  }, [subPage, currentUser, chats, contacts]);
+
+  if (!currentUser) return null;
 
   const handleAvatarSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -210,12 +247,13 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
       setConfirmPassword('');
       setShowPasswordModal(false);
       setTimeout(() => setSuccess(null), 3000);
-    } catch (err: any) {
-      console.error('❌ Password change error:', err);
-      if (err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
+    } catch (err: unknown) {
+      logger.error('settings', 'Password change error:', err);
+      const code = err && typeof err === 'object' && 'code' in err ? (err as { code: string }).code : '';
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
         setError('Current password is incorrect');
       } else {
-        setError(err.message || 'Failed to change password');
+        setError((err instanceof Error ? err.message : String(err)) || 'Failed to change password');
       }
     } finally {
       setLoading(false);
@@ -258,8 +296,8 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
       // Close modal
       setShowEmailModal(false);
       setCurrentPassword('');
-    } catch (err: any) {
-      setError(err.message || 'Failed to send email verification');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to send email verification');
     } finally {
       setLoading(false);
     }
@@ -279,8 +317,8 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
       setSuccess(`User blocked successfully`);
       setBlockUserId('');
       setTimeout(() => setSuccess(null), 3000);
-    } catch (err: any) {
-      setError(err.message || 'Failed to block user');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to block user');
     } finally {
       setLoading(false);
     }
@@ -294,21 +332,21 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
       setBlockList(prev => prev.filter(id => id !== blockedUserId));
       setSuccess(`User unblocked successfully`);
       setTimeout(() => setSuccess(null), 3000);
-    } catch (err: any) {
-      setError(err.message || 'Failed to unblock user');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to unblock user');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleUpdatePrivacySetting = async (key: keyof PrivacySettings, value: any) => {
+  const handleUpdatePrivacySetting = async (key: keyof PrivacySettings, value: PrivacySettings[keyof PrivacySettings]) => {
     try {
       setLoading(true);
-      await updatePrivacySettings(currentUser.userId, { [key]: value } as any);
+      await updatePrivacySettings(currentUser.userId, { [key]: value } as Partial<PrivacySettings>);
       setPrivacySettings(prev => ({ ...prev!, [key]: value }));
       setLoading(false);
-    } catch (err: any) {
-      setError(err.message || 'Failed to update setting');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to update setting');
       setLoading(false);
     }
   };
@@ -321,8 +359,8 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
       setDeviceSessions(prev => prev.filter(d => d.id !== deviceId));
       setSuccess('Device logged out successfully');
       setTimeout(() => setSuccess(null), 3000);
-    } catch (err: any) {
-      setError(err.message || 'Failed to logout device');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to logout device');
     } finally {
       setLoading(false);
     }
@@ -338,46 +376,12 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
       setDeviceSessions(prev => prev.filter(d => d.id === currentDeviceId));
       setSuccess('All other devices logged out');
       setTimeout(() => setSuccess(null), 3000);
-    } catch (err: any) {
-      setError(err.message || 'Failed to logout other devices');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to logout other devices');
     } finally {
       setLoading(false);
     }
   };
-
-  // If parent controls subpage (via forcedSubPage), use that; otherwise use local state
-  const subPage: SubPage = (forcedSubPage as SubPage) ?? localSubPage;
-
-  // ─── Load Storage Stats ─────────────────────────────────────────────────────
-  useEffect(() => {
-    if (subPage !== 'storage' || !currentUser) return;
-    const loadStorage = async () => {
-      try {
-        if (navigator.storage && navigator.storage.estimate) {
-          const est = await navigator.storage.estimate();
-          setStorageUsed(est.usage || 0);
-          setStorageTotal(est.quota || 0);
-        }
-        const { listLocalChatIds, loadMessages } = await import('../../utils/sqliteMessageStore');
-        const chatIds = await listLocalChatIds();
-        const chatStats: Array<{ chatId: string; name: string; messageCount: number; sizeBytes: number }> = [];
-        for (const cid of chatIds) {
-          try {
-            const msgs = await loadMessages(currentUser.userId, cid);
-            const sizeBytes = msgs.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
-            const chat = chats.find(c => c.id === cid);
-            const contact = chat ? contacts.find(ct => ct.id === chat.contactId) : null;
-            chatStats.push({ chatId: cid, name: contact?.name || cid, messageCount: msgs.length, sizeBytes });
-          } catch { /* skip failed chats */ }
-        }
-        chatStats.sort((a, b) => b.sizeBytes - a.sizeBytes);
-        setChatStorage(chatStats);
-      } catch (err) {
-        console.warn('⚠️ Failed to load storage stats:', err);
-      }
-    };
-    loadStorage();
-  }, [subPage, currentUser]);
 
   const handleDeleteAccount = async () => {
     if (!window.confirm('WARNING: This will permanently delete your account, all messages, friendships, and data. This cannot be undone. Are you sure?')) return;
@@ -419,16 +423,16 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
       // 3. Delete Auth User
       await user.delete();
 
-      console.log('✅ Account deleted');
+      logger.info('settings', 'Account deleted');
       logout();
-    } catch (err: any) {
-      setError(err.message || 'Failed to delete account. Check your password.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to delete account. Check your password.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleUpdateSettings = async (updates: any) => {
+  const handleUpdateSettings = async (updates: Partial<AppSettings>) => {
     // updateSettings handles both native storage save and Firebase sync
     updateSettings(updates);
 
@@ -445,7 +449,7 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
       setLoading(true);
       setError(null);
       const { loadMessages } = await import('../../utils/sqliteMessageStore');
-      const allChats: any = {};
+      const allChats: Record<string, { contactName: string; contactId: string; messages: Message[] }> = {};
       let exported = 0;
       let failed = 0;
 
@@ -461,7 +465,7 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
           exported++;
         } catch {
           failed++;
-          console.warn(`⚠️ Failed to export chat ${chat.id}`);
+          logger.warn('settings', `Failed to export chat ${chat.id}`);
         }
       }
 
@@ -492,7 +496,7 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
       setSuccess(`Exported ${exported} chat${exported !== 1 ? 's' : ''}${failed > 0 ? ` (${failed} failed)` : ''}`);
       setTimeout(() => setSuccess(null), 3000);
     } catch (err) {
-      setError('Failed to export chats: ' + (err as any).message);
+      setError('Failed to export chats: ' + (err instanceof Error ? err.message : String(err)));
     } finally {
       setLoading(false);
     }
@@ -676,7 +680,7 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
                     setSuccess('Data export downloaded successfully');
                     setTimeout(() => setSuccess(null), 3000);
                   } catch (err) {
-                    setError('Failed to export data: ' + (err as any).message);
+                    setError('Failed to export data: ' + (err instanceof Error ? err.message : String(err)));
                   } finally {
                     setLoading(false);
                   }
@@ -777,11 +781,11 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
                   const currentIdx = options.findIndex(o => o.value === currentVal);
                   const nextOption = options[(currentIdx + 1) % options.length];
                   setDisappearingMessages(currentUser.userId, nextOption.value > 0, nextOption.value);
-                  setPrivacySettings((prev: any) => ({
-                    ...prev,
+                  setPrivacySettings((prev) => ({
+                    ...(prev ?? {}),
                     disappearingMessages: nextOption.value > 0,
-                    defaultDisappearingTime: nextOption.value,
-                  }));
+                    defaultDisappearingTime: nextOption.value
+                  } as PrivacySettings));
                 }}
               />
             </Section>
@@ -796,7 +800,7 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
                 icon={<Mail size={18} className="text-wa-text-muted" />}
                 label="Change email"
                 sub={currentUser.email}
-                onClick={handleChangeEmail}
+                onClick={() => { setShowEmailModal(true); setError(null); setNewEmail(currentUser.email || ''); setCurrentPassword(''); }}
               />
               <Row
                 icon={<Lock size={18} className="text-wa-text-muted" />}
@@ -865,7 +869,7 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
                 icon={<VolumeX size={18} className="text-wa-text-muted" />} 
                 label="Vibration" 
                 sub={vibrationType || 'Default'}
-                onClick={() => setVibrationType(vibrationType === 'default' ? 'strong' : vibrationType === 'strong' ? 'light' : 'default')}
+                onClick={() => { const next = vibrationType === 'default' ? 'strong' : vibrationType === 'strong' ? 'light' : 'default'; setVibrationType(next); updateSettings({ vibrationType: next }); }}
               />
             </Section>
             <Section label="GROUPS">
@@ -1035,6 +1039,116 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
                   ))}
                 </Section>
               )}
+              <Section label="BACKUP AND RESTORE">
+                <div className="px-4 py-3">
+                  <p className="text-wa-text-muted mb-3" style={{ fontSize: '0.8rem' }}>
+                    Export all messages and call history encrypted with a master password.
+                    Backups are AES-256-GCM encrypted — only your password can decrypt them.
+                  </p>
+                  <input
+                    type="password"
+                    placeholder="Master password for backup"
+                    value={backupPassword}
+                    onChange={(e) => setBackupPassword(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-wa-secondary border border-wa-border text-wa-primary text-sm mb-3 focus:outline-none focus:border-wa-accent"
+                  />
+                  <div className="flex gap-2">
+                    <button
+                      onClick={async () => {
+                        if (!backupPassword || backupPassword.length < 8) {
+                          setSuccess('Password must be at least 8 characters');
+                          setTimeout(() => setSuccess(null), 3000);
+                          return;
+                        }
+                        if (!currentUser) return;
+                        setBackupInProgress(true);
+                        try {
+                          const result = await createBackup(backupPassword, currentUser.userId);
+                          if (result.success) {
+                            setSuccess(`Backup saved (${((result.size || 0) / 1024).toFixed(0)} KB)`);
+                            setBackupPassword('');
+                            const list = await listBackups();
+                            setBackups(list);
+                          } else {
+                            setSuccess(`Backup failed: ${result.error}`);
+                          }
+                          setTimeout(() => setSuccess(null), 5000);
+                        } catch (err) {
+                          setSuccess(`Backup failed: ${err}`);
+                          setTimeout(() => setSuccess(null), 5000);
+                        }
+                        setBackupInProgress(false);
+                      }}
+                      disabled={backupInProgress || !backupPassword}
+                      className="flex-1 px-3 py-2 rounded-lg bg-wa-accent text-white text-sm font-medium disabled:opacity-50"
+                    >
+                      {backupInProgress ? 'Creating...' : 'Create Backup'}
+                    </button>
+                  </div>
+                </div>
+                {backups.length > 0 && (
+                  <div className="px-4 pb-3">
+                    <p className="text-wa-text-muted mb-2" style={{ fontSize: '0.75rem', fontWeight: 600 }}>Existing Backups</p>
+                    {backups.slice(0, 5).map((b) => (
+                      <div key={b.filename} className="flex items-center justify-between py-2 border-b border-wa-border/5 last:border-0">
+                        <div className="flex-1 min-w-0">
+                          <p className="text-wa-primary truncate" style={{ fontSize: '0.8rem' }}>{b.filename}</p>
+                          <p className="text-wa-text-muted" style={{ fontSize: '0.7rem' }}>{(b.size / 1024).toFixed(0)} KB</p>
+                        </div>
+                        <div className="flex gap-1 ml-2">
+                          <button
+                            onClick={async () => {
+                              if (!backupPassword) {
+                                setSuccess('Enter your master password to restore');
+                                setTimeout(() => setSuccess(null), 3000);
+                                return;
+                              }
+                              if (!window.confirm('Restore this backup? Current data will be overwritten.')) return;
+                              setRestoreInProgress(true);
+                              try {
+                                const data = await readBackupFile(b.filename);
+                                if (!data) {
+                                  setSuccess('Failed to read backup file');
+                                  setTimeout(() => setSuccess(null), 3000);
+                                  setRestoreInProgress(false);
+                                  return;
+                                }
+                                const result = await restoreBackup(backupPassword, data);
+                                if (result.success) {
+                                  setSuccess(`Restored ${result.messageCount || 0} messages. Restart app to apply.`);
+                                  setBackupPassword('');
+                                } else {
+                                  setError(`Restore failed: ${result.error}`);
+                                }
+                                setTimeout(() => { setSuccess(null); setError(null); }, 5000);
+                              } catch (err) {
+                                setError(`Restore failed: ${err}`);
+                                setTimeout(() => setError(null), 5000);
+                              }
+                              setRestoreInProgress(false);
+                            }}
+                            disabled={restoreInProgress}
+                            className="px-2 py-1 rounded text-xs bg-wa-secondary text-wa-primary border border-wa-border"
+                          >
+                            {restoreInProgress ? '...' : 'Restore'}
+                          </button>
+                          <button
+                            onClick={async () => {
+                              if (!window.confirm('Delete this backup?')) return;
+                              await deleteBackup(b.filename);
+                              const list = await listBackups();
+                              setBackups(list);
+                            }}
+                            className="px-2 py-1 rounded text-xs text-red-500 border border-red-500/30"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Section>
               <Section>
                 <Row
                   icon={<Trash2 size={18} className="text-wa-text-muted" />}
@@ -1089,7 +1203,7 @@ export default function SettingsPage({ onSubPageChange, forcedSubPage }: Setting
                           {device.deviceName}
                         </p>
                         <p className="text-wa-text-muted" style={{ fontSize: '0.78rem' }}>
-                          {device.isActive ? 'Active now' : `Last active: ${new Date((device.lastActivity as any)?.toDate?.() || device.lastActivity).toLocaleDateString()}`}
+                          {device.isActive ? 'Active now' : `Last active: ${new Date((device.lastActivity as { toDate?: () => Date })?.toDate?.() || device.lastActivity as unknown as string | number).toLocaleDateString()}`}
                           {device.id === currentDeviceId && ' (this device)'}
                         </p>
                       </div>

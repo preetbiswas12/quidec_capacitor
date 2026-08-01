@@ -1,23 +1,18 @@
 /**
- * Socket.IO Call Service
- * ─────────────────────
- * Replaces Firebase RTDB/Firestore call service with Socket.IO + PostgreSQL.
- *
- * Incoming calls: Socket.IO `incoming-call` event (replaces RTDB onChildAdded)
- * Call history: REST API to quidec_server PostgreSQL (replaces Firestore subcollection)
- * Call state: Socket.IO events (replaces Firestore document)
+ * Socket.IO Call Service — Local-Only History
+ * ────────────────────────────────────────────
+ * Call history is stored locally in SQLite (encrypted at rest).
+ * Server is used only for signaling (initiate/accept/reject/end).
+ * No call metadata leaves the device.
  */
 
 import { socketService } from '../socketService';
-import logger from '../logger';
-
-const SERVER_URL = import.meta.env.VITE_SERVER_URL || 'http://localhost:3000';
+import { saveCallRecord, getCallHistory as getLocalCallHistory, deleteCallRecord as deleteLocalCallRecord, clearCallHistory as clearLocalCallHistory, type StoredCallRecord } from '../sqliteMessageStore';
 
 /**
- * Save a call record — now handled by server PostgreSQL on call end.
- * This is a no-op if the server auto-saves; kept for explicit saves.
+ * Save a call record to local SQLite only.
  */
-async function saveCallRecord(uid: string, callData: {
+async function saveCall(uid: string, callData: {
   callId: string;
   contactId: string;
   contactName: string;
@@ -25,56 +20,59 @@ async function saveCallRecord(uid: string, callData: {
   type: 'voice' | 'video';
   direction: 'incoming' | 'outgoing' | 'missed';
   duration?: number;
-  timestamp?: any;
+  timestamp?: number;
 }): Promise<void> {
-  // Server auto-saves call history when end-call is received.
-  // This function is kept for any manual saves needed.
-  logger.debug('socketCallService', `saveCallRecord — server handles this: ${callData.callId}`);
-}
-
-/**
- * Fetch call history from server PostgreSQL.
- */
-async function getCallHistory(uid: string, limitCount: number = 50): Promise<any[]> {
-  try {
-    const token = localStorage.getItem('authToken');
-    if (!token) return [];
-
-    const response = await fetch(`${SERVER_URL}/api/calls/history?limit=${limitCount}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = await response.json();
-    return data.calls || [];
-  } catch (err: any) {
-    logger.error('socketCallService', `getCallHistory failed: ${err.message}`);
-    return [];
-  }
-}
-
-/**
- * Listen to call history — polls server periodically or uses Socket.IO events.
- * Returns unsubscribe function.
- */
-function listenToCallHistory(uid: string, callback: (records: any[]) => void): () => void {
-  // Server pushes call-history-updated when a call ends
-  const unsub = socketService.on('call-history-updated', (data: { calls: any[] }) => {
-    callback(data.calls || []);
+  await saveCallRecord({
+    id: callData.callId,
+    contactId: callData.contactId,
+    contactName: callData.contactName,
+    contactAvatar: callData.contactAvatar,
+    type: callData.type,
+    direction: callData.direction,
+    duration: callData.duration || 0,
+    timestamp: callData.timestamp || Date.now(),
   });
+}
 
-  // Initial fetch
+/**
+ * Fetch call history from local SQLite.
+ */
+async function getCallHistory(uid: string, limitCount: number = 50): Promise<StoredCallRecord[]> {
+  return getLocalCallHistory(limitCount);
+}
+
+/**
+ * Listen to call history — purely local, updates via callback after saves.
+ * Returns unsubscribe function (no-op since there's no server subscription).
+ */
+function listenToCallHistory(uid: string, callback: (records: StoredCallRecord[]) => void): () => void {
+  // Initial fetch from local SQLite
   getCallHistory(uid).then(callback).catch(() => {});
 
-  return unsub;
+  // No server-side subscription needed — history is local-only.
+  // Callers should re-fetch after saveCall/deleteCall/clearCallHistory.
+  return () => {};
 }
 
 /**
- * Listen for incoming calls — now via Socket.IO event (replaces RTDB onChildAdded).
- * Server emits `incoming-call` when a caller initiates.
+ * Listen for incoming calls via Socket.IO (signaling only, no metadata stored).
  */
-function listenToIncomingCalls(uid: string, callback: (call: any | null) => void): () => void {
-  const unsub = socketService.on('incoming-call', (data: {
+interface IncomingCallData {
+  id: string;
+  callId: string;
+  callerId: string;
+  receiverId: string;
+  callerName: string;
+  callerAvatar?: string;
+  callType: 'voice' | 'video';
+  status: string;
+  timestamp: number;
+  sessionId: string | null;
+  token: string | null;
+}
+
+function listenToIncomingCalls(uid: string, callback: (call: IncomingCallData | null) => void): () => void {
+  const unsub = socketService.onEvent<{
     callId: string;
     callerId: string;
     callerName: string;
@@ -82,7 +80,7 @@ function listenToIncomingCalls(uid: string, callback: (call: any | null) => void
     callType: 'voice' | 'video';
     sessionId: string | null;
     token: string | null;
-  }) => {
+  }>('incoming-call', (data) => {
     callback({
       id: data.callId,
       callId: data.callId,
@@ -102,31 +100,21 @@ function listenToIncomingCalls(uid: string, callback: (call: any | null) => void
 }
 
 /**
- * Delete a call record — server handles via call history.
+ * Delete a single call record from local SQLite.
  */
 async function deleteCallRecord(uid: string, callId: string): Promise<void> {
-  logger.debug('socketCallService', `deleteCallRecord — server-side: ${callId}`);
+  await deleteLocalCallRecord(callId);
 }
 
 /**
- * Clear all call history — server handles via REST API.
+ * Clear all call history from local SQLite.
  */
-async function clearCallHistory(uid: string): Promise<void> {
-  try {
-    const token = localStorage.getItem('authToken');
-    if (!token) return;
-
-    await fetch(`${SERVER_URL}/api/calls/history`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-  } catch (err: any) {
-    logger.error('socketCallService', `clearCallHistory failed: ${err.message}`);
-  }
+async function clearCallHistory(_uid: string): Promise<void> {
+  await clearLocalCallHistory();
 }
 
 export const socketCallService = {
-  saveCallRecord,
+  saveCallRecord: saveCall,
   getCallHistory,
   listenToCallHistory,
   listenToIncomingCalls,

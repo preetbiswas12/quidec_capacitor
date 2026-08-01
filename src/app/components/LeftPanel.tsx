@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router';
 import { motion, AnimatePresence } from 'motion/react';
 import { toast } from 'sonner';
 import { useApp } from '../context/AppContext';
+import logger from '../../utils/logger';
 import type { SearchResult } from '../context/AppContext';
 import ChatList from './ChatList';
 import StatusTab from './StatusTab';
@@ -130,7 +131,7 @@ export default function LeftPanel() {
       setActiveChatId(chatId);
       navigate(`/app/chat/${chatId}`);
     } catch (err) {
-      console.error('❌ Failed to start chat:', err);
+      logger.error('LeftPanel', 'Failed to start chat:', err);
     }
     setShowNewChat(false);
     setNewChatSearch('');
@@ -160,7 +161,7 @@ export default function LeftPanel() {
         if (firestoreMatch) { setIdResult(firestoreMatch); setIdNotFound(false); }
         else { setIdResult(null); setIdNotFound(true); }
       } catch (err) {
-        console.error('❌ Search failed:', err);
+        logger.error('LeftPanel', 'Search failed:', err);
         setIdResult(null); setIdNotFound(true);
       }
     } else {
@@ -216,18 +217,18 @@ export default function LeftPanel() {
 
       {/* Header */}
       {!settingsSubPage && (
-        <div className="flex-shrink-0 bg-wa-header border-b border-wa-border/8 pt-safe">
+        <div className="flex-shrink-0 bg-wa-header border-b border-wa-border/10 pt-safe shadow-header">
           {activeTab === 'settings' ? (
-            <div className="flex items-center px-4 py-2.5">
-              <button onClick={() => setActiveTab('chats')} className="text-wa-header-icon hover:text-wa-primary p-1.5 -ml-1.5 rounded-full hover:bg-white/5 transition-colors duration-150 flex-shrink-0">
+            <div className="flex items-center px-4 py-3">
+              <button onClick={() => setActiveTab('chats')} className="text-wa-header-icon hover:text-wa-primary p-2 -ml-2 rounded-full hover:bg-white/5 transition-spring flex-shrink-0">
                 <ArrowLeft size={20} />
               </button>
-              <h1 className="text-wa-primary ml-2" style={{ fontSize: '1.1rem', fontWeight: 600, letterSpacing: '-0.3px' }}>Settings</h1>
+              <h1 className="text-wa-primary ml-2" style={{ fontSize: '1.15rem', fontWeight: 600, letterSpacing: '-0.3px' }}>Settings</h1>
             </div>
           ) : activeTab === 'status' ? (
-            <div className="flex items-center justify-between px-4 py-2.5">
-              <button onClick={() => setActiveTab('settings')} className="hover:opacity-80 transition-opacity duration-150">
-                <div className="w-9 h-9 rounded-full bg-wa-secondary flex items-center justify-center overflow-hidden border border-wa-border/20">
+            <div className="flex items-center justify-between px-4 py-3">
+              <button onClick={() => setActiveTab('settings')} className="press-effect">
+                <div className="w-10 h-10 rounded-full bg-wa-secondary flex items-center justify-center overflow-hidden border border-wa-border/20">
                   {currentUser.avatar ? (
                     <img src={currentUser.avatar} alt="me" className="w-full h-full object-cover" />
                   ) : (
@@ -238,15 +239,15 @@ export default function LeftPanel() {
                 </div>
               </button>
 
-              <h1 className="text-wa-primary" style={{ fontSize: '1.05rem', fontWeight: 600, letterSpacing: '-0.3px' }}>Status</h1>
+              <h1 className="text-wa-primary" style={{ fontSize: '1.15rem', fontWeight: 600, letterSpacing: '-0.3px' }}>Status</h1>
 
-              <div className="flex items-center gap-0.5">
+              <div className="flex items-center gap-1">
                 <div className="relative" ref={menuRef}>
                   <button
                     onClick={() => setShowMenu(v => !v)}
-                    className={`p-1.5 rounded-full hover:bg-white/5 transition-colors duration-150 ${showMenu ? 'text-wa-primary bg-white/5' : 'text-wa-header-icon hover:text-wa-primary'}`}
+                    className={`p-2 rounded-full hover:bg-white/5 transition-spring ${showMenu ? 'text-wa-primary bg-white/5' : 'text-wa-header-icon hover:text-wa-primary'}`}
                   >
-                    <MoreVertical size={18} />
+                    <MoreVertical size={19} />
                   </button>
                   {showMenu && (
                     <div className="absolute right-0 top-full mt-1 w-52 bg-wa-menu-bg rounded-xl shadow-2xl overflow-hidden z-50 border border-wa-border/60">
@@ -266,10 +267,10 @@ export default function LeftPanel() {
               </div>
             </div>
           ) : (
-            <div className="flex items-center justify-between px-4 py-2.5">
+            <div className="flex items-center justify-between px-4 py-3">
               {showGlobalSearch ? (
                 <>
-                  <button onClick={resetGlobalSearch} className="text-wa-header-icon hover:text-wa-primary p-1.5 transition-colors duration-150">
+                  <button onClick={resetGlobalSearch} className="text-wa-header-icon hover:text-wa-primary p-2 -ml-2 rounded-full hover:bg-white/5 transition-spring">
                     <ArrowLeft size={20} />
                   </button>
                   <div className="flex-1 mx-3 flex items-center gap-2">
@@ -284,7 +285,7 @@ export default function LeftPanel() {
                       style={{ fontSize: '0.9rem' }}
                     />
                     {globalSearchQuery && (
-                      <button onClick={() => handleGlobalSearch('')} className="p-1 rounded-full hover:bg-wa-secondary/50 transition-colors duration-150">
+                      <button onClick={() => handleGlobalSearch('')} className="p-1.5 rounded-full hover:bg-wa-secondary/50 transition-spring">
                         <X size={16} className="text-wa-text-muted" />
                       </button>
                     )}
@@ -292,8 +293,8 @@ export default function LeftPanel() {
                 </>
               ) : (
                 <>
-                  <button onClick={() => setActiveTab('settings')} className="hover:opacity-80 transition-opacity duration-150">
-                    <div className="w-9 h-9 rounded-full bg-wa-secondary flex items-center justify-center overflow-hidden border border-wa-border/20">
+                  <button onClick={() => setActiveTab('settings')} className="press-effect">
+                    <div className="w-10 h-10 rounded-full bg-wa-secondary flex items-center justify-center overflow-hidden border border-wa-border/20">
                       {currentUser.avatar ? (
                         <img src={currentUser.avatar} alt="me" className="w-full h-full object-cover" />
                       ) : (
@@ -304,31 +305,31 @@ export default function LeftPanel() {
                     </div>
                   </button>
 
-                  <h1 className="text-wa-primary" style={{ fontSize: '1.05rem', fontWeight: 600, letterSpacing: '-0.3px' }}>
+                  <h1 className="text-wa-primary" style={{ fontSize: '1.15rem', fontWeight: 600, letterSpacing: '-0.3px' }}>
                     {activeTab === 'chats' ? 'Veill' : 'Status'}
                   </h1>
 
-                  <div className="flex items-center gap-0.5">
+                  <div className="flex items-center gap-1">
                     {activeTab === 'chats' && (
                       <button
                         onClick={() => setShowGlobalSearch(true)}
-                        className="text-wa-header-icon hover:text-wa-primary p-1.5 rounded-full hover:bg-white/5 transition-colors duration-150"
+                        className="text-wa-header-icon hover:text-wa-primary p-2 rounded-full hover:bg-white/5 transition-spring"
                         title="Search messages"
                       >
-                        <Search size={18} />
+                        <Search size={19} />
                       </button>
                     )}
                     {activeTab === 'chats' && (
                       <button
                         onClick={() => setShowRequests(true)}
-                        className="relative text-wa-header-icon hover:text-wa-primary p-1.5 rounded-full hover:bg-white/5 transition-colors duration-150"
+                        className="relative text-wa-header-icon hover:text-wa-primary p-2 rounded-full hover:bg-white/5 transition-spring"
                         title="Message Requests"
                       >
-                        <Users size={18} />
+                        <Users size={19} />
                         {pendingIncomingCount > 0 && (
                           <span
                             className="absolute -top-0.5 -right-0.5 bg-wa-accent text-white rounded-full flex items-center justify-center"
-                            style={{ minWidth: 16, height: 16, fontSize: '0.6rem', fontWeight: 700, padding: '0 3px' }}
+                            style={{ minWidth: 17, height: 17, fontSize: '0.6rem', fontWeight: 700, padding: '0 3px' }}
                           >
                             {pendingIncomingCount > 9 ? '9+' : pendingIncomingCount}
                           </span>
@@ -338,18 +339,18 @@ export default function LeftPanel() {
                     {activeTab === 'chats' && (
                       <button
                         onClick={() => setShowNewChat(true)}
-                        className="text-wa-header-icon hover:text-wa-primary p-1.5 rounded-full hover:bg-white/5 transition-colors duration-150"
+                        className="text-wa-header-icon hover:text-wa-primary p-2 rounded-full hover:bg-white/5 transition-spring"
                         title="New chat"
                       >
-                        <PenSquare size={18} />
+                        <PenSquare size={19} />
                       </button>
                     )}
                     <div className="relative" ref={menuRef}>
                       <button
                         onClick={() => setShowMenu(v => !v)}
-                        className={`p-1.5 rounded-full hover:bg-white/5 transition-colors duration-150 ${showMenu ? 'text-wa-primary bg-white/5' : 'text-wa-header-icon hover:text-wa-primary'}`}
+                        className={`p-2 rounded-full hover:bg-white/5 transition-spring ${showMenu ? 'text-wa-primary bg-white/5' : 'text-wa-header-icon hover:text-wa-primary'}`}
                       >
-                        <MoreVertical size={18} />
+                        <MoreVertical size={19} />
                       </button>
                       {showMenu && (
                         <div className="absolute right-0 top-full mt-1 w-52 bg-wa-menu-bg rounded-xl shadow-2xl overflow-hidden z-50 border border-wa-border/60">
@@ -455,7 +456,7 @@ export default function LeftPanel() {
 
       {/* Bottom Nav */}
       {!settingsSubPage && (
-        <div className="flex-shrink-0 bg-wa-header/95 backdrop-blur-md border-b border-wa-border/8 pb-6">
+        <div className="flex-shrink-0 bg-wa-header/95 backdrop-blur-md border-t border-wa-border/10 pb-safe shadow-header">
           <div className="flex">
             {tabs.map(tab => {
               const isActive = activeTab === tab.id;
@@ -857,8 +858,8 @@ export default function LeftPanel() {
                     setGroupSearch('');
                     setActiveChatId(groupId);
                     navigate(`/app/chat/${groupId}`);
-                  } catch (err: any) {
-                    toast.error('Failed to create group: ' + err.message);
+                  } catch (err: unknown) {
+                    toast.error('Failed to create group: ' + (err instanceof Error ? err.message : String(err)));
                   } finally {
                     setCreatingGroup(false);
                   }

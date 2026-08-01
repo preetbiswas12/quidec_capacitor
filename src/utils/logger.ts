@@ -38,12 +38,12 @@ const SENSITIVE_FIELDS = [
 ];
 
 // Fields to truncate (large but not sensitive)
-const TRUNCATE_FIELDS = [
-  'message',
-  'content',
-  'body',
-  'description',
-];
+// const TRUNCATE_FIELDS = [
+//   'message',
+//   'content',
+//   'body',
+//   'description',
+// ];
 
 /**
  * Sanitize an object for logging

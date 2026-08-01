@@ -1,33 +1,30 @@
 /**
- * Socket.IO Message Service
- * ─────────────────────────
- * Replaces the Firebase RTDB delivery pipe with Socket.IO.
- * Uses the server's PostgreSQL for persistence instead of Firestore.
- *
- * The SQLite local store (sqliteMessageStore.ts) is kept as-is for offline cache.
- * E2EE encryption is kept as-is (encryptMessageV2).
+ * Socket.IO Message Service — Relay-Only Architecture
+ * ──────────────────────────────────────────────────
+ * The server NEVER sees plaintext. All content is encrypted client-side.
  *
  * Flow:
- *   1. Send: encrypt locally → store in SQLite → emit('send-message') → server stores in PG
+ *   1. Send: encrypt locally → store in SQLite → emit('send-message') with encrypted blob
  *   2. Receive: socket.on('new-message') → decrypt → store in SQLite → update UI
- *   3. Status: socket.on('message-status') → update SQLite → update UI ticks
+ *   3. Reconnect: emit('get-pending') → receive queued messages → decrypt → store → update UI
  *   4. Read receipts: socket.on('messages-read') → update SQLite → update UI
+ *
+ * The server only relays opaque encrypted payloads. It cannot read message content.
  */
 
 import { socketService } from '../socketService';
 import {
   appendMessage,
-  loadMessages as loadLocalMessages,
   StoredMessage,
 } from '../sqliteMessageStore';
-import { encryptMessageV2 } from '../encryption';
+import { encryptMessageV2, decryptMessageV2 } from '../encryption';
 import logger from '../logger';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export interface SendMessageOptions {
-  to: string;           // recipient user ID
-  content: string;
+  to: string;           // recipient user ID (numeric string)
+  content: string;      // plaintext — encrypted before sending
   messageType?: string; // text | image | audio | video | file
   mediaId?: string;     // pre-uploaded media metadata ID
   replyToId?: string;
@@ -35,153 +32,106 @@ export interface SendMessageOptions {
   conversationId?: string;
 }
 
-export interface MessageStatusUpdate {
-  messageId: string;
-  status: 'sent' | 'delivered' | 'read';
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/**
+ * Compute SHA-256 hash of a string (for payload integrity).
+ */
+async function sha256hex(input: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const data = encoder.encode(input);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
 }
-
-// ─── Callbacks ───────────────────────────────────────────────────────────────
-
-type MessageHandler = (message: any) => void;
-type StatusHandler = (update: MessageStatusUpdate) => void;
-type ReadHandler = (data: { conversationId: string; readBy: string; readAt: string }) => void;
-type TypingHandler = (data: { from: string; username: string }) => void;
 
 // ─── Service ─────────────────────────────────────────────────────────────────
 
 class SocketMessageService {
-  private messageHandlers: Set<MessageHandler> = new Set();
-  private statusHandlers: Set<StatusHandler> = new Set();
-  private readHandlers: Set<ReadHandler> = new Set();
-  private typingHandlers: Set<TypingHandler> = new Set();
   private currentUserId: string = '';
 
   /**
    * Initialize the service with the current user's ID.
    * Must be called after login, before using the service.
+   *
+   * NOTE: Listeners for incoming messages, receipts, deletions, and typing
+   * are handled by messageService + AppContext. This service only provides
+   * send-path methods (sendMessage, sendReadReceipt, etc.) and pending fetch.
    */
   init(userId: string) {
     this.currentUserId = userId;
-    this.setupListeners();
-  }
-
-  private setupListeners() {
-    // ─── Incoming message from server ───────────────────────────────────────
-    socketService.on('new-message', async (data: any) => {
-      logger.info('SocketMessageService', `Incoming: ${data.messageType} from ${data.senderUsername}`);
-
-      // Decrypt content if needed
-      let content = data.content;
-      if (content && data.isEncrypted) {
-        try {
-          const { decryptMessageV2 } = await import('../encryption');
-          const decrypted = await decryptMessageV2(content, this.currentUserId, data.senderId);
-          content = decrypted.content;
-        } catch (err) {
-          logger.warn('SocketMessageService', `Decrypt failed: ${err}`);
-        }
-      }
-
-      // Store in local SQLite
-      const stored: StoredMessage = {
-        id: data.id,
-        chatId: data.conversationId,
-        senderId: data.senderId,
-        content: content || '',
-        type: (data.messageType || 'text') as any,
-        timestamp: data.createdAt,
-        status: 'delivered',
-        replyToId: data.replyToId,
-        mediaPath: data.mediaId || undefined,
-      };
-
-      await appendMessage(this.currentUserId, stored);
-
-      // Confirm delivery to server
-      socketService.emit('message-delivered', {
-        messageId: data.id,
-        conversationId: data.conversationId,
-      });
-
-      // Notify UI
-      for (const handler of this.messageHandlers) {
-        handler(data);
-      }
-    });
-
-    // ─── Message sent confirmation from server ─────────────────────────────
-    socketService.on('message-sent', async (data: { tempId?: string; message: any }) => {
-      logger.info('SocketMessageService', `Sent: ${data.message.id}`);
-
-      // Update local store with server-assigned ID
-      if (data.tempId && data.tempId !== data.message.id) {
-        // The SQLite store should handle this mapping
-      }
-
-      // Update status in local store
-      await this.updateLocalStatus(data.message.id, 'sent');
-
-      // Notify UI
-      for (const handler of this.statusHandlers) {
-        handler({ messageId: data.message.id, status: 'sent' });
-      }
-    });
-
-    // ─── Message status update (delivered/read) ─────────────────────────────
-    socketService.on('message-status', async (data: { messageId: string; status: string }) => {
-      logger.info('SocketMessageService', `Status: ${data.messageId} → ${data.status}`);
-
-      await this.updateLocalStatus(data.messageId, data.status as any);
-
-      for (const handler of this.statusHandlers) {
-        handler({ messageId: data.messageId, status: data.status as any });
-      }
-    });
-
-    // ─── Messages read by recipient ─────────────────────────────────────────
-    socketService.on('messages-read', async (data: { conversationId: string; readBy: string; readAt: string }) => {
-      logger.info('SocketMessageService', `Read: ${data.conversationId} by ${data.readBy}`);
-
-      for (const handler of this.readHandlers) {
-        handler(data);
-      }
-    });
-
-    // ─── Typing indicators ──────────────────────────────────────────────────
-    socketService.on('typing-start', (data: { from: string; username: string }) => {
-      for (const handler of this.typingHandlers) {
-        handler(data);
-      }
-    });
-
-    socketService.on('typing-stop', (data: { from: string }) => {
-      for (const handler of this.typingHandlers) {
-        handler({ ...data, username: '' });
-      }
-    });
-
-    // ─── Conversations list from server ─────────────────────────────────────
-    socketService.on('conversations-list', (data: { conversations: any[] }) => {
-      logger.info('SocketMessageService', `Loaded ${data.conversations.length} conversations`);
-    });
-
-    // ─── Messages history from server ───────────────────────────────────────
-    socketService.on('messages-history', (data: { conversationId: string; messages: any[]; hasMore: boolean }) => {
-      logger.info('SocketMessageService', `Loaded ${data.messages.length} messages for ${data.conversationId}`);
-    });
   }
 
   /**
-   * Send a message. Handles encryption, local storage, and server relay.
+   * Request pending messages from server (called on reconnect / app open).
+   * Server returns all queued encrypted payloads via ack callback, then deletes them.
+   */
+  async fetchPendingMessages() {
+    try {
+      const response = await socketService.request('get-pending') as {
+        success: boolean;
+        messages: Array<{
+          senderId: string | number;
+          encryptedPayload: string;
+          contentType?: string;
+          messageId?: string;
+          tempId?: string;
+          timestamp?: number;
+        }>;
+      };
+
+      if (!response?.success || !response.messages || response.messages.length === 0) return;
+
+      logger.info('SocketMessageService', `Fetched ${response.messages.length} pending messages via ack`);
+
+      for (const msg of response.messages) {
+        const senderId = String(msg.senderId);
+        const encryptedPayload = msg.encryptedPayload;
+
+        let content = '';
+        try {
+          const decrypted = await decryptMessageV2(encryptedPayload, this.currentUserId, senderId);
+          content = decrypted.content || '';
+        } catch (err) {
+          logger.warn('SocketMessageService', `Pending decrypt failed: ${err}`);
+          content = '[Encrypted message]';
+        }
+
+        const stored: StoredMessage = {
+          id: msg.messageId || '',
+          chatId: this.getConversationId(this.currentUserId, senderId),
+          senderId,
+          content,
+          type: (msg.contentType || 'text') as StoredMessage['type'],
+          timestamp: new Date(msg.timestamp || Date.now()).toISOString(),
+          status: 'delivered',
+          mediaPath: undefined,
+        };
+
+        await appendMessage(this.currentUserId, stored);
+
+        // Confirm delivery — include recipientId
+        socketService.emit('message-delivered', {
+          messageId: msg.messageId,
+          conversationId: stored.chatId,
+          recipientId: senderId,
+        });
+      }
+    } catch (err) {
+      logger.warn('SocketMessageService', `fetchPendingMessages failed: ${err}`);
+    }
+  }
+
+  /**
+   * Send a message. Encrypts locally, sends encrypted blob to server relay.
    */
   async sendMessage(options: SendMessageOptions): Promise<string> {
     const tempId = options.tempId || `${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
     try {
-      // Encrypt content
+      // 1. Encrypt content (server never sees plaintext)
       let encryptedContent = options.content;
       try {
-        const { encryptMessageV2 } = await import('../encryption');
         const { encrypted } = await encryptMessageV2(
           { content: options.content, messageType: options.messageType || 'text' },
           this.currentUserId,
@@ -189,46 +139,64 @@ class SocketMessageService {
         );
         encryptedContent = encrypted;
       } catch (err) {
-        logger.warn('SocketMessageService', `Encrypt failed, sending plaintext: ${err}`);
-        encryptedContent = options.content;
+        logger.error('SocketMessageService', `Encrypt failed — refusing to send unencrypted: ${err}`);
+        throw new Error('Encryption failed — cannot send unencrypted message');
       }
 
-      // Store optimistically in local SQLite
+      // 2. Compute integrity hash
+      const payloadHash = await sha256hex(encryptedContent);
+
+      // 3. Store optimistically in local SQLite (plaintext for our own messages)
+      const chatId = options.conversationId || this.getConversationId(this.currentUserId, options.to);
       const stored: StoredMessage = {
         id: tempId,
-        chatId: options.conversationId || [this.currentUserId, options.to].sort().join('_'),
+        chatId,
         senderId: this.currentUserId,
-        content: options.content, // Store plaintext locally (it's our own message)
-        type: (options.messageType || 'text') as any,
+        content: options.content,
+        type: (options.messageType || 'text') as StoredMessage['type'],
         timestamp: new Date().toISOString(),
         status: 'sending',
         replyToId: options.replyToId,
+        mediaPath: options.mediaId || undefined,
       };
 
       await appendMessage(this.currentUserId, stored);
 
-      // Send to server (server handles encryption verification and PG storage)
+      // 4. Send encrypted payload to server relay
       socketService.emit('send-message', {
+        recipientId: options.to,  // Firebase UID — server resolves to numeric ID
+        encryptedPayload: encryptedContent,   // Opaque blob — server cannot decrypt
+        payloadHash,                           // SHA-256 for integrity
+        contentType: options.messageType || 'text',
         tempId,
-        to: options.to,
-        content: options.content, // Send plaintext; server encrypts for PG if needed
-        messageType: options.messageType || 'text',
-        mediaId: options.mediaId,
-        replyToId: options.replyToId,
+        chunkCount: 1,
+        totalSize: new TextEncoder().encode(options.content).length,
       });
 
+      logger.info('SocketMessageService', `Sent: ${tempId}`);
       return tempId;
-    } catch (err: any) {
-      logger.error('SocketMessageService', `Send failed: ${err.message}`);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      logger.error('SocketMessageService', `Send failed: ${message}`);
       throw err;
     }
+  }
+
+  /**
+   * Send a read receipt (encrypted status update).
+   */
+  sendReadReceipt(chatId: string, lastMessageId: string) {
+    socketService.emit('mark-read', { chatId, lastMessageId });
   }
 
   /**
    * Mark messages as read when opening a conversation.
    */
   markAsRead(conversationId: string, otherUserId: string) {
-    socketService.emit('chat-opened', { conversationId, otherUserId });
+    socketService.emit('mark-read', {
+      chatId: [this.currentUserId, otherUserId].sort().join('_'),
+      lastMessageId: '',
+    });
   }
 
   /**
@@ -243,56 +211,17 @@ class SocketMessageService {
   }
 
   /**
-   * Load messages from server (with pagination).
+   * Generate conversation ID (consistent for both directions).
    */
-  loadMessages(conversationId: string, before?: string, limit = 50) {
-    socketService.emit('load-messages', { conversationId, before, limit });
+  private getConversationId(uid1: string, uid2: string): string {
+    return [uid1, uid2].sort().join('_');
   }
 
   /**
-   * Load conversation list from server.
-   */
-  loadConversations() {
-    socketService.emit('load-conversations');
-  }
-
-  /**
-   * Register handlers.
-   */
-  onMessage(handler: MessageHandler): () => void {
-    this.messageHandlers.add(handler);
-    return () => this.messageHandlers.delete(handler);
-  }
-
-  onStatus(handler: StatusHandler): () => void {
-    this.statusHandlers.add(handler);
-    return () => this.statusHandlers.delete(handler);
-  }
-
-  onRead(handler: ReadHandler): () => void {
-    this.readHandlers.add(handler);
-    return () => this.readHandlers.delete(handler);
-  }
-
-  onTyping(handler: TypingHandler): () => void {
-    this.typingHandlers.add(handler);
-    return () => this.typingHandlers.delete(handler);
-  }
-
-  private async updateLocalStatus(messageId: string, status: 'sending' | 'sent' | 'delivered' | 'read') {
-    // The SQLite store handles status updates via appendMessage or a dedicated update
-    // This is a pass-through; the SQLite schema handles the UPDATE
-    logger.debug('SocketMessageService', `Local status: ${messageId} → ${status}`);
-  }
-
-  /**
-   * Cleanup all listeners.
+   * Cleanup (no-op — listeners are managed by messageService + AppContext).
    */
   destroy() {
-    this.messageHandlers.clear();
-    this.statusHandlers.clear();
-    this.readHandlers.clear();
-    this.typingHandlers.clear();
+    // Intentionally empty — this service no longer owns listeners.
   }
 }
 

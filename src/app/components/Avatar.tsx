@@ -1,3 +1,5 @@
+import { useState } from 'react';
+
 interface AvatarProps {
   src?: string | null;
   name: string;
@@ -8,6 +10,8 @@ interface AvatarProps {
 }
 
 export default function Avatar({ src, name, color, size = 40, isOnline, className = '' }: AvatarProps) {
+  const [imgError, setImgError] = useState(false);
+  
   const initials = name
     .split(' ')
     .map(n => n[0])
@@ -15,16 +19,16 @@ export default function Avatar({ src, name, color, size = 40, isOnline, classNam
     .join('')
     .toUpperCase();
 
+  const showImage = src && !imgError;
+
   return (
     <div className={`relative flex-shrink-0 ${className}`} style={{ width: size, height: size }}>
-      {src ? (
+      {showImage ? (
         <img
           src={src}
           alt={name}
           className="w-full h-full rounded-full object-cover ring-1 ring-wa-border/10"
-          onError={(e) => {
-            (e.target as HTMLImageElement).style.display = 'none';
-          }}
+          onError={() => setImgError(true)}
         />
       ) : (
         <div

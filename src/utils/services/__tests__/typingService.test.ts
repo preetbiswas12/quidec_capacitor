@@ -13,11 +13,13 @@ vi.mock('firebase/database', () => ({
 }));
 
 vi.mock('../shared', () => ({
-  sanitizePathComponent: (s: string) => s.replace(/[.#$\[\]@]/g, '_'),
+  sanitizePathComponent: (s: string) => s.replace(/[.#$[\]@]/g, '_'),
 }));
 
 import { ref, set, remove, onValue } from 'firebase/database';
-import {
+import typingService from '../typingService';
+
+const {
   setTyping,
   setGroupTyping,
   listenToTyping,
@@ -26,7 +28,7 @@ import {
   sendGroupTypingIndicator,
   listenToTypingIndicators,
   listenToGroupTypingIndicators,
-} from '../typingService';
+} = typingService;
 
 const mockRef = vi.mocked(ref);
 const mockSet = vi.mocked(set);

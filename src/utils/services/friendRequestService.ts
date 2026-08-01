@@ -7,7 +7,6 @@ import {
   doc,
   setDoc,
   updateDoc,
-  deleteDoc,
   getDoc,
   collection,
   query,
@@ -18,12 +17,23 @@ import {
   arrayUnion,
   arrayRemove,
   serverTimestamp,
-  Timestamp,
 } from 'firebase/firestore';
 import { db } from '../firebase';
-import { sanitizePathComponent } from './shared';
 import { friendRequestLimiter } from '../validators';
 import { decryptUserData } from '../e2ee';
+import logger from '../logger';
+
+interface FriendRequestNotification {
+  type: string;
+  from?: string;
+  message: string;
+  timestamp?: Date;
+}
+
+interface UserInfo {
+  username?: string;
+  [key: string]: unknown;
+}
 
 export const friendRequestService = {
   /**
@@ -37,33 +47,33 @@ export const friendRequestService = {
         throw new Error('Too many friend requests. Please try again later.');
       }
 
-      console.log(`👥 Sending friend request from ${fromUid} to ${toUid}`);
+      logger.info('friend-request', `👥 Sending friend request from ${fromUid} to ${toUid}`);
 
       const requestId = `${Date.now()}_${Math.random()}`;
 
       // Get user info with timeout
-      let fromUserInfo: any, toUserInfo: any;
+      let fromUserInfo: UserInfo | null = null, toUserInfo: UserInfo | null = null;
       try {
         [fromUserInfo, toUserInfo] = await Promise.all([
           Promise.race([
             this.getUserInfo(fromUid),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout')), 5000))
+            new Promise<null>((_, reject) => setTimeout(() => reject(new Error('Timeout')), 5000))
           ]),
           Promise.race([
             this.getUserInfo(toUid),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout')), 5000))
+            new Promise<null>((_, reject) => setTimeout(() => reject(new Error('Timeout')), 5000))
           ])
         ]);
       } catch (infoErr) {
-        console.warn('sendFriendRequest', `Failed to get user info: ${infoErr}`);
+        logger.warn('friend-request', `sendFriendRequest - Failed to get user info: ${infoErr}`);
       }
 
       // Create request document
       await setDoc(doc(db, 'friendRequests', requestId), {
         fromUid,
         toUid,
-        fromUsername: (fromUserInfo as any)?.username || 'Unknown',
-        toUsername: (toUserInfo as any)?.username || 'Unknown',
+        fromUsername: fromUserInfo?.username || 'Unknown',
+        toUsername: toUserInfo?.username || 'Unknown',
         status: 'pending',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -74,20 +84,21 @@ export const friendRequestService = {
         await this.sendNotificationToUser(toUid, {
           type: 'friend-request',
           from: fromUid,
-          message: `${(fromUserInfo as any)?.username || 'Someone'} sent you a friend request`,
+          message: `${fromUserInfo?.username || 'Someone'} sent you a friend request`,
           timestamp: new Date(),
         });
       } catch (notifErr) {
-        console.warn('sendFriendRequest', `Notification failed: ${notifErr}`);
+        logger.warn('friend-request', `sendFriendRequest - Notification failed: ${notifErr}`);
       }
 
       const duration = Date.now() - startTime;
-      console.log(`✅ Friend request sent in ${duration}ms`);
+      logger.info('friend-request', `✅ Friend request sent in ${duration}ms`);
       return { success: true, requestId };
-    } catch (error: any) {
+    } catch (error: unknown) {
       const duration = Date.now() - startTime;
-      console.error('sendFriendRequest', `Failed after ${duration}ms: ${error.message}`);
-      throw new Error(`Failed to send friend request: ${error.message}`);
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('friend-request', `sendFriendRequest - Failed after ${duration}ms: ${message}`);
+      throw new Error(`Failed to send friend request: ${message}`);
     }
   },
 
@@ -98,7 +109,7 @@ export const friendRequestService = {
     const startTime = Date.now();
 
     try {
-      console.log(`👥 Accepting friend request ${requestId}`);
+      logger.info('friend-request', `👥 Accepting friend request ${requestId}`);
 
       const batch = writeBatch(db);
 
@@ -129,14 +140,15 @@ export const friendRequestService = {
           timestamp: new Date(),
         });
       } catch (notifErr) {
-        console.warn('acceptFriendRequest', `Notification failed: ${notifErr}`);
+        logger.warn('friend-request', `acceptFriendRequest - Notification failed: ${notifErr}`);
       }
 
       const duration = Date.now() - startTime;
-      console.log(`✅ Friend request accepted in ${duration}ms`);
+      logger.info('friend-request', `✅ Friend request accepted in ${duration}ms`);
       return { success: true };
-    } catch (error: any) {
-      console.error('❌ Error accepting friend request:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('friend-request', '❌ Error accepting friend request:', message);
       throw error;
     }
   },
@@ -144,17 +156,18 @@ export const friendRequestService = {
   /**
    * Reject friend request
    */
-  async rejectFriendRequest(requestId: string, toUid: string) {
+  async rejectFriendRequest(requestId: string, _toUid: string) {
     try {
       await updateDoc(doc(db, 'friendRequests', requestId), {
         status: 'rejected',
         updatedAt: serverTimestamp(),
       });
 
-      console.log(`✅ Friend request rejected`);
+      logger.info('friend-request', `✅ Friend request rejected`);
       return { success: true };
-    } catch (error: any) {
-      console.error('❌ Error rejecting friend request:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('friend-request', '❌ Error rejecting friend request:', message);
       throw error;
     }
   },
@@ -177,8 +190,9 @@ export const friendRequestService = {
       }));
 
       return requests;
-    } catch (error: any) {
-      console.error('❌ Error getting pending requests:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('friend-request', '❌ Error getting pending requests:', message);
       return [];
     }
   },
@@ -186,7 +200,7 @@ export const friendRequestService = {
   /**
    * Listen to pending friend requests in real-time
    */
-  listenToPendingRequests(uid: string, callback: (requests: any[]) => void) {
+  listenToPendingRequests(uid: string, callback: (requests: Record<string, unknown>[]) => void) {
     const q = query(
       collection(db, 'friendRequests'),
       where('toUid', '==', uid),
@@ -200,7 +214,7 @@ export const friendRequestService = {
       }));
       callback(requests);
     }, (error) => {
-      console.error('❌ Error listening to pending requests:', error.message);
+      logger.error('friend-request', '❌ Error listening to pending requests:', error.message);
       callback([]);
     });
 
@@ -210,7 +224,7 @@ export const friendRequestService = {
   /**
    * Listen to outgoing friend requests in real-time
    */
-  listenToOutgoingRequests(uid: string, callback: (requests: any[]) => void) {
+  listenToOutgoingRequests(uid: string, callback: (requests: Record<string, unknown>[]) => void) {
     const q = query(
       collection(db, 'friendRequests'),
       where('fromUid', '==', uid),
@@ -224,7 +238,7 @@ export const friendRequestService = {
       }));
       callback(requests);
     }, (error) => {
-      console.error('❌ Error listening to outgoing requests:', error.message);
+      logger.error('friend-request', '❌ Error listening to outgoing requests:', error.message);
       callback([]);
     });
 
@@ -247,10 +261,11 @@ export const friendRequestService = {
       });
 
       await batch.commit();
-      console.log(`✅ Friend removed`);
+      logger.info('friend-request', `✅ Friend removed`);
       return { success: true };
-    } catch (error: any) {
-      console.error('❌ Error removing friend:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('friend-request', '❌ Error removing friend:', message);
       throw error;
     }
   },
@@ -272,8 +287,9 @@ export const friendRequestService = {
       );
 
       return friendsDetails.filter(Boolean);
-    } catch (error: any) {
-      console.error('❌ Error getting friends list:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('friend-request', '❌ Error getting friends list:', message);
       return [];
     }
   },
@@ -291,8 +307,9 @@ export const friendRequestService = {
       } catch {
         return raw;
       }
-    } catch (error: any) {
-      console.error('❌ Error getting user info:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('friend-request', '❌ Error getting user info:', message);
       return null;
     }
   },
@@ -302,7 +319,7 @@ export const friendRequestService = {
 
 
    */
-  async sendNotificationToUser(uid: string, notification: any) {
+  async sendNotificationToUser(uid: string, notification: FriendRequestNotification) {
     try {
       const notificationsRef = collection(
         db,
@@ -318,9 +335,10 @@ export const friendRequestService = {
         createdAt: serverTimestamp(),
       });
 
-      console.log(`✅ Notification sent to user ${uid}`);
-    } catch (error: any) {
-      console.error('❌ Error sending notification:', error.message);
+      logger.info('friend-request', `✅ Notification sent to user ${uid}`);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('friend-request', '❌ Error sending notification:', message);
     }
   },
 };

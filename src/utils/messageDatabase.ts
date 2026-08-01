@@ -4,7 +4,12 @@
  * All sensitive data is encrypted with conversation keys
  */
 
-import { saveEncryptedMessage, retrieveDecryptedMessage } from '../utils/encryptedChunkedMedia'
+import { saveEncryptedMedia, retrieveDecryptedMedia } from '../utils/encryptedChunkedMedia'
+import logger from './logger'
+
+// Use .veill-based functions under the old names for backward compat
+const _saveEncryptedMessage = saveEncryptedMedia
+const retrieveDecryptedMessage = retrieveDecryptedMedia
 
 export interface EncryptedMessageRecord {
   messageId: string
@@ -43,13 +48,13 @@ class EncryptedMessageDatabase {
       const request = indexedDB.open(this.dbName, this.dbVersion)
 
       request.onerror = () => {
-        console.error('❌ Database open error:', request.error)
+        logger.error('database', '❌ Database open error:', request.error)
         reject(request.error)
       }
 
       request.onsuccess = () => {
         this.db = request.result
-        console.log('✅ Encrypted message database initialized')
+        logger.info('database', '✅ Encrypted message database initialized')
         resolve()
       }
 
@@ -62,7 +67,7 @@ class EncryptedMessageDatabase {
           messageStore.createIndex('conversationId', 'conversationId', { unique: false })
           messageStore.createIndex('timestamp', 'timestamp', { unique: false })
           messageStore.createIndex('status', 'status', { unique: false })
-          console.log('✅ Created messages object store')
+          logger.info('database', '✅ Created messages object store')
         }
 
         // Media metadata table
@@ -71,14 +76,14 @@ class EncryptedMessageDatabase {
           mediaStore.createIndex('conversationId', 'conversationId', { unique: false })
           mediaStore.createIndex('uploadedAt', 'uploadedAt', { unique: false })
           mediaStore.createIndex('status', 'status', { unique: false })
-          console.log('✅ Created mediaMetadata object store')
+          logger.info('database', '✅ Created mediaMetadata object store')
         }
 
         // Conversation index table
         if (!db.objectStoreNames.contains('conversations')) {
           const convStore = db.createObjectStore('conversations', { keyPath: 'conversationId' })
           convStore.createIndex('lastMessageTime', 'lastMessageTime', { unique: false })
-          console.log('✅ Created conversations object store')
+          logger.info('database', '✅ Created conversations object store')
         }
       }
     })
@@ -99,7 +104,7 @@ class EncryptedMessageDatabase {
       const putRequest = messageStore.put(message)
 
       putRequest.onerror = () => {
-        console.error('❌ Failed to store message:', putRequest.error)
+        logger.error('database', '❌ Failed to store message:', putRequest.error)
         reject(putRequest.error)
       }
 
@@ -113,7 +118,7 @@ class EncryptedMessageDatabase {
 
         convRequest.onerror = () => reject(convRequest.error)
         convRequest.onsuccess = () => {
-          console.log(`✅ Message ${message.messageId} stored`)
+          logger.info('database', `✅ Message ${message.messageId} stored`)
           resolve()
         }
       }
@@ -141,7 +146,7 @@ class EncryptedMessageDatabase {
       const request = index.getAll(range)
 
       request.onerror = () => {
-        console.error('❌ Failed to retrieve messages:', request.error)
+        logger.error('database', '❌ Failed to retrieve messages:', request.error)
         reject(request.error)
       }
 
@@ -187,7 +192,7 @@ class EncryptedMessageDatabase {
 
         putRequest.onerror = () => reject(putRequest.error)
         putRequest.onsuccess = () => {
-          console.log(`✅ Message ${messageId} status updated to ${status}`)
+          logger.info('database', `✅ Message ${messageId} status updated to ${status}`)
           resolve()
         }
       }
@@ -209,12 +214,12 @@ class EncryptedMessageDatabase {
       const putRequest = store.put(metadata)
 
       putRequest.onerror = () => {
-        console.error('❌ Failed to store media metadata:', putRequest.error)
+        logger.error('database', '❌ Failed to store media metadata:', putRequest.error)
         reject(putRequest.error)
       }
 
       putRequest.onsuccess = () => {
-        console.log(`✅ Media metadata ${metadata.fileId} stored`)
+        logger.info('database', `✅ Media metadata ${metadata.fileId} stored`)
         resolve()
       }
 
@@ -235,7 +240,7 @@ class EncryptedMessageDatabase {
       const request = store.get(fileId)
 
       request.onerror = () => {
-        console.error('❌ Failed to retrieve media metadata:', request.error)
+        logger.error('database', '❌ Failed to retrieve media metadata:', request.error)
         reject(request.error)
       }
 
@@ -262,7 +267,7 @@ class EncryptedMessageDatabase {
       const request = index.getAll(range)
 
       request.onerror = () => {
-        console.error('❌ Failed to retrieve conversation media:', request.error)
+        logger.error('database', '❌ Failed to retrieve conversation media:', request.error)
         reject(request.error)
       }
 
@@ -290,12 +295,12 @@ class EncryptedMessageDatabase {
       const deleteRequest = store.delete(messageId)
 
       deleteRequest.onerror = () => {
-        console.error('❌ Failed to delete message:', deleteRequest.error)
+        logger.error('database', '❌ Failed to delete message:', deleteRequest.error)
         reject(deleteRequest.error)
       }
 
       deleteRequest.onsuccess = () => {
-        console.log(`✅ Message ${messageId} deleted`)
+        logger.info('database', `✅ Message ${messageId} deleted`)
         resolve()
       }
 
@@ -346,9 +351,7 @@ class EncryptedMessageDatabase {
               mediaCount++
               cursor.continue()
             } else {
-              console.log(
-                `✅ Cleared conversation ${conversationId}: ${messageCount} messages, ${mediaCount} media`
-              )
+              logger.info('database', `✅ Cleared conversation ${conversationId}: ${messageCount} messages, ${mediaCount} media`)
               resolve()
             }
           }
@@ -434,15 +437,15 @@ export async function saveEncryptedMessageWithMedia(
   user2: string
 ): Promise<EncryptedMessageRecord> {
   try {
-    // Save encrypted message data
-    const encryptedMsg = await saveEncryptedMessage(
-      {
-        content: messageContent,
-        senderId,
-        recipientId,
-        timestamp: Date.now(),
-        attachments: attachmentFileIds,
-      },
+    // Serialize message content as UTF-8 bytes and encrypt as .veill
+    const encoder = new TextEncoder()
+    const messageBytes = encoder.encode(messageContent)
+
+    const result = await saveEncryptedMedia(
+      messageBytes,
+      'document',
+      'text/plain',
+      `msg_${Date.now()}.txt`,
       user1,
       user2
     )
@@ -455,13 +458,13 @@ export async function saveEncryptedMessageWithMedia(
       senderId,
       recipientId,
       conversationId,
-      content: messageContent, // Stored in plain for display, real content in chunks
+      content: messageContent,
       attachmentFileIds,
       timestamp: Date.now(),
       status: 'sent',
-      encryptedChunkId: encryptedMsg.messageId,
-      totalChunks: encryptedMsg.chunks,
-      messageHash: encryptedMsg.fileHash,
+      encryptedChunkId: result.fileId,
+      totalChunks: 1, // .veill is a single file
+      messageHash: result.hash,
     }
 
     // Store in database
@@ -469,7 +472,7 @@ export async function saveEncryptedMessageWithMedia(
 
     return messageRecord
   } catch (err) {
-    console.error('❌ Failed to save encrypted message with media:', err)
+    logger.error('database', '❌ Failed to save encrypted message with media:', err)
     throw err
   }
 }
@@ -487,9 +490,13 @@ export async function getDecryptedMessage(
   attachments?: string[]
 }> {
   try {
-    return await retrieveDecryptedMessage(encryptedChunkId, user1, user2)
+    const result = await retrieveDecryptedMessage(encryptedChunkId, user1, user2)
+    const decoder = new TextDecoder()
+    return {
+      content: decoder.decode(result.data),
+    }
   } catch (err) {
-    console.error('❌ Failed to retrieve decrypted message:', err)
+    logger.error('database', '❌ Failed to retrieve decrypted message:', err)
     throw err
   }
 }

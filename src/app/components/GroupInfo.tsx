@@ -1,8 +1,8 @@
 import { useState, useRef } from 'react';
 import type { ReactNode } from 'react';
 import {
-  X, Search, Bell, Trash2, MessageSquare,
-  FileText, ExternalLink, Download, Image as ImageIcon, Link as LinkIcon,
+  X, Search, Bell, MessageSquare,
+  Download,
   Camera, Edit3, Check, ChevronRight, ShieldAlert, LogOut, UserPlus,
   Copy, Share2, ArrowLeft, Crown,
 } from 'lucide-react';
@@ -20,14 +20,14 @@ export default function GroupInfo() {
   const {
     contacts, messages, updateContact, updateGroupInfo,
     addGroupMembers, removeGroupMember, leaveGroup, transferOwnership,
-    currentUser, groups, markGroupRead,
+    currentUser, groups, markGroupRead: _markGroupRead,
   } = useApp();
 
   const group = groups.find(g => g.groupId === groupId);
   const contact = contacts.find(c => c.id === groupId);
 
   const [isMuted, setIsMuted] = useState(false);
-  const [mediaTab, setMediaTab] = useState<MediaTab>('media');
+  const [_mediaTab, _setMediaTab] = useState<MediaTab>('media');
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [editingGroupName, setEditingGroupName] = useState(false);
   const [groupNameEdit, setGroupNameEdit] = useState('');
@@ -74,8 +74,9 @@ export default function GroupInfo() {
         await updateGroupInfo(groupId!, { name: groupNameEdit.trim() }, currentUser.userId);
       }
       updateContact(groupId!, { name: groupNameEdit.trim() });
-    } catch (err: any) {
-      toast.error(err.message || 'Failed to update group');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to update group';
+      toast.error(msg);
     }
     setEditingGroupName(false);
   };
@@ -86,8 +87,9 @@ export default function GroupInfo() {
         await updateGroupInfo(groupId!, { description: descriptionEdit.trim() }, currentUser.userId);
       }
       updateContact(groupId!, { about: descriptionEdit.trim() });
-    } catch (err: any) {
-      toast.error(err.message || 'Failed to update description');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to update description';
+      toast.error(msg);
     }
     setEditingDescription(false);
   };
@@ -116,12 +118,12 @@ export default function GroupInfo() {
 
   // Pull real media/links/docs from this chat's messages
   const chatMessages = messages[groupId!] || [];
-  const mediaMessages = chatMessages.filter(m => m.type === 'image' && (m as any).imageUrl);
+  const mediaMessages = chatMessages.filter(m => m.type === 'image' && m.imageUrl);
   const docMessages   = chatMessages.filter(m => m.type === 'document');
   const linkMessages  = chatMessages.filter(m => m.type === 'link');
   const totalShared   = mediaMessages.length + docMessages.length + linkMessages.length;
 
-  const tabDefs: { id: MediaTab; label: string; count: number }[] = [
+  const _tabDefs: { id: MediaTab; label: string; count: number }[] = [
     { id: 'media', label: 'Media', count: mediaMessages.length },
     { id: 'docs',  label: 'Docs',  count: docMessages.length },
     { id: 'links', label: 'Links', count: linkMessages.length },
@@ -313,8 +315,8 @@ export default function GroupInfo() {
                           if (window.confirm(`Remove ${member?.name || memberId} from the group?`)) {
                             try {
                               if (currentUser) await removeGroupMember(groupId!, memberId, currentUser.userId);
-                            } catch (err: any) {
-                              toast.error(err.message);
+                            } catch (err: unknown) {
+                              toast.error(err instanceof Error ? err.message : 'Failed to remove member');
                             }
                           }
                         }}
@@ -335,8 +337,8 @@ export default function GroupInfo() {
                                 const { db } = await import('../../utils/firebase');
                                 await updateDoc(doc(db, 'groups', groupId!), { admins: arrayUnion(memberId) });
                               }
-                            } catch (err: any) {
-                              toast.error(err.message);
+                            } catch (err: unknown) {
+                              toast.error(err instanceof Error ? err.message : 'Failed to make admin');
                             }
                           }
                         }}
@@ -353,8 +355,8 @@ export default function GroupInfo() {
                             try {
                               await transferOwnership(groupId!, memberId);
                               toast.success(`Ownership transferred to ${member?.name || memberId}`);
-                            } catch (err: any) {
-                              toast.error(err.message);
+                            } catch (err: unknown) {
+                              toast.error(err instanceof Error ? err.message : 'Failed to transfer ownership');
                             }
                           }
                         }}
@@ -411,8 +413,8 @@ export default function GroupInfo() {
                         if (currentUser) await addGroupMembers(groupId!, [c.id], currentUser.userId);
                         setShowAddMembers(false);
                         setAddMemberSearch('');
-                      } catch (err: any) {
-                        toast.error(err.message);
+                      } catch (err: unknown) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to add member');
                       }
                     }}
                     className="w-full flex items-center gap-3 px-2 py-3 hover:bg-wa-secondary/50 transition-colors text-left"
@@ -453,9 +455,9 @@ export default function GroupInfo() {
               <button
                 key={m.id}
                 className="w-20 h-20 rounded-xl overflow-hidden bg-wa-secondary/20 flex-shrink-0"
-                onClick={() => setLightboxImage((m as any).imageUrl)}
+                onClick={() => setLightboxImage(m.imageUrl ?? null)}
               >
-                <img src={(m as any).imageUrl} alt="media" className="w-full h-full object-cover" />
+                <img src={m.imageUrl} alt="media" className="w-full h-full object-cover" />
               </button>
             ))}
             {totalShared > 5 && (
@@ -497,8 +499,8 @@ export default function GroupInfo() {
               try {
                 await leaveGroup(groupId!);
                 navigate('/app');
-              } catch (err: any) {
-                toast.error(err.message);
+              } catch (err: unknown) {
+                toast.error(err instanceof Error ? err.message : 'Failed to leave group');
               }
             }
           }}
@@ -538,7 +540,7 @@ function ActionButton({ icon, label, onClick }: { icon: ReactNode; label: string
 }
 
 /** Helper to set active chat in context — imported from useApp but we need a lightweight version */
-function setActiveChatInContext(chatId: string) {
+function setActiveChatInContext(_chatId: string) {
   // This is a no-op placeholder — the actual context is set by ChatWindow on mount.
   // Navigation to /app/chat/:id will trigger ChatWindow which calls setActiveChatId.
 }

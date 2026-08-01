@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useMemo, memo } from 'react';
 import { useParams, useNavigate } from 'react-router';
 import {
   ArrowLeft, Video, MoreVertical, Smile, Paperclip,
@@ -9,28 +9,31 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence, useMotionValue, useTransform } from 'motion/react';
 
-function toTimeStr(ts: any): string {
+type FirestoreTimestamp = { toDate: () => Date } | { seconds: number } | string | number | null | undefined;
+
+function toTimeStr(ts: FirestoreTimestamp): string {
   if (!ts) return '';
   try {
     let date: Date;
-    if (typeof ts?.toDate === 'function') {
+    if (typeof ts === 'object' && 'toDate' in ts) {
       date = ts.toDate();
-    } else if (typeof ts?.seconds === 'number') {
+    } else if (typeof ts === 'object' && 'seconds' in ts) {
       date = new Date(ts.seconds * 1000);
     } else {
-      date = new Date(ts);
+      date = new Date(ts as string | number);
     }
     if (isNaN(date.getTime())) return '';
     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   } catch { return ''; }
 }
 
-function toMillis(ts: any): number {
+function toMillis(ts: FirestoreTimestamp): number {
   if (!ts) return 0;
   if (typeof ts === 'number') return ts;
   if (typeof ts === 'string') return new Date(ts).getTime();
-  if (ts?.seconds) return ts.seconds * 1000;
-  return new Date(ts).getTime();
+  if (typeof ts === 'object' && 'seconds' in ts) return ts.seconds * 1000;
+  if (typeof ts === 'object' && 'toDate' in ts) return ts.toDate().getTime();
+  return 0;
 }
 import { useApp } from '../context/AppContext';
 import Avatar from './Avatar';
@@ -38,7 +41,7 @@ import TypingDots from './TypingDots';
 import ContactInfo from './ContactInfo';
 import EmojiPicker from './EmojiPicker';
 import { loadMediaWithCache } from '../../utils/mediaUploadHandler';
-import type { Message } from '../context/AppContext';
+import type { Message, Contact } from '../context/AppContext';
 import { Share } from '@capacitor/share';
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import { validateMessage, messageLimiter } from '../../utils/validators';
@@ -46,6 +49,7 @@ import { mediaValidator } from '../../utils/mediaValidator';
 import { compressImage, formatBytes } from '../../utils/imageCompression';
 import { messageQueue } from '../../utils/persistentMessageQueue';
 import { sanitizeUrl } from '../../utils/sanitize';
+import logger from '../../utils/logger';
 import { toast } from 'sonner';
 import { idbPaginator } from '../../utils/idbPaginator';
 import { typingService } from '../../utils/firebaseServices';
@@ -64,9 +68,7 @@ const STICKER_CATEGORIES: Record<string, string[]> = {
   'Objects': ['⌚','📱','📲','💻','⌨️','🖥️','🖨️','🖱️','🖲️','💾','💿','📀','📼','📷','📸','📹','🎥','📽️','🎞️','📞','☎️','📟','📠','📺','📻','🎙️','🎚️','🎛️','🧭','⏱️','⏲️','⏰','🕰️','💡','🔦','🕯️','🪔','💰','💵','💴','💶','💷','🪙','💸','💳','🧾','💹','✉️','📧','📨','📩','📤','📥','📦','📫','📪','📬','📭','📮'],
 };
 
-const STICKER_SEND_LIST = Object.values(STICKER_CATEGORIES).flat();
-
-export default function ChatWindow() {
+function ChatWindow() {
   const { id: chatId } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const {
@@ -74,8 +76,8 @@ export default function ChatWindow() {
     setActiveChatId, contactInfoOpen, setContactInfoOpen,
     replyTo, setReplyTo, reactToMessage, clearChat,
     deleteMessage, deleteMessageForMe, forwardMessages, addMessagesToChat, toggleStarMessage, editMessage, currentUser,
-    setDisappearingTimer, isDisappearingActive, getDisappearingRemaining, disappearingTimers,
-    markAsRead
+    setDisappearingTimer, isDisappearingActive, disappearingTimers,
+    markAsRead, leaveGroup, mutedChats, toggleMuteChat
   } = useApp();
 
   const [text, setText] = useState('');
@@ -133,7 +135,7 @@ export default function ChatWindow() {
 
   const chat = chats.find(c => c.id === chatId);
   const contact = chat ? contacts.find(c => c.id === chat.contactId) : null;
-  const chatMessages = chatId ? (messages[chatId] || []) : [];
+  const chatMessages = useMemo(() => chatId ? (messages[chatId] || []) : [], [chatId, messages]);
   const isTyping = chatId ? typingContacts[chatId] : false;
 
   const matchedMsgIds = msgSearch.trim()
@@ -156,7 +158,7 @@ export default function ChatWindow() {
       if (pendingMedia?.previewUrl) URL.revokeObjectURL(pendingMedia.previewUrl);
       setPendingMedia(null);
     };
-  }, [chatId]); // Removed markAsRead from deps — use ref instead
+  }, [chatId, pendingMedia?.previewUrl, setActiveChatId]); // Removed markAsRead from deps — use ref instead
 
   useEffect(() => {
     if (!showSearch && isNearBottom) messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -231,7 +233,7 @@ export default function ChatWindow() {
             // Merge paginator results into messages state
             if (result.items && result.items.length > 0) {
               // Use context helper to merge older messages
-              addMessagesToChat(chatId, result.items as any);
+              addMessagesToChat(chatId, result.items as unknown as Message[]);
             }
 
             if (result.items.length < 50) {
@@ -239,7 +241,7 @@ export default function ChatWindow() {
             }
           }
         } catch (error) {
-          console.error('Failed to load older messages:', error);
+          logger.error('chat', `Failed to load older messages: ${error}`);
         } finally {
           setIsLoadingMessages(false);
         }
@@ -248,7 +250,7 @@ export default function ChatWindow() {
 
     container.addEventListener('scroll', handleScroll);
     return () => container.removeEventListener('scroll', handleScroll);
-  }, [chatId, hasOlderMessages, isLoadingMessages, chatMessages]);
+  }, [chatId, hasOlderMessages, isLoadingMessages, chatMessages, addMessagesToChat]);
 
   // Track scroll position for scroll-to-bottom FAB
   useEffect(() => {
@@ -299,7 +301,7 @@ export default function ChatWindow() {
         : {};
       
       // Capture reply state before clearing (async gap)
-      const replySnapshot = replyTo;
+      const _replySnapshot = replyTo;
       setText('');
       setReplyTo(null);
       
@@ -314,10 +316,10 @@ export default function ChatWindow() {
       }
       inputRef.current?.focus();
       
-    } catch (error: any) {
+    } catch (error: unknown) {
       // Show error to user
-      setSendError(error.message || 'Failed to send message');
-      console.error('Error sending message:', error);
+      setSendError(error instanceof Error ? error.message : 'Failed to send message');
+      logger.error('chat', `Error sending message: ${error}`);
       
       // Clear error after 4 seconds
       setTimeout(() => setSendError(null), 4000);
@@ -337,7 +339,7 @@ export default function ChatWindow() {
 
     // Try to fetch page metadata (title, description, image)
     let linkTitle = '';
-    let linkDescription = '';
+    let _linkDescription = '';
     const parsed = new URL(url);
     const domain = parsed.hostname.replace('www.', '');
     linkTitle = domain.charAt(0).toUpperCase() + domain.slice(1);
@@ -361,7 +363,7 @@ export default function ChatWindow() {
         const pageTitle = html.match(/<title[^>]*>([^<]+)<\/title>/i);
         if (ogTitle?.[1]) linkTitle = ogTitle[1].trim();
         else if (pageTitle?.[1]) linkTitle = pageTitle[1].trim();
-        if (ogDesc?.[1]) linkDescription = ogDesc[1].trim();
+        if (ogDesc?.[1]) _linkDescription = ogDesc[1].trim();
       }
     } catch {
       // Fetch failed (CORS/network) — use domain-based fallback
@@ -403,10 +405,10 @@ export default function ChatWindow() {
       setPendingMedia({ file: compressedFile, type: 'image', previewUrl });
       setShowAttachSheet(false);
       e.target.value = '';
-    } catch (error: any) {
-      setSendError(error.message || 'Failed to process image');
+    } catch (error: unknown) {
+      setSendError(error instanceof Error ? error.message : 'Failed to process image');
       setTimeout(() => setSendError(null), 4000);
-      console.error('Image processing error:', error);
+      logger.error('chat', `Image processing error: ${error}`);
     }
   };
 
@@ -424,8 +426,8 @@ export default function ChatWindow() {
 
       setPendingMedia({ file, type: 'document' });
       setShowAttachSheet(false);
-    } catch (error: any) {
-      setSendError(error.message || 'Failed to process document');
+    } catch (error: unknown) {
+      setSendError(error instanceof Error ? error.message : 'Failed to process document');
       setTimeout(() => setSendError(null), 4000);
     }
     e.target.value = '';
@@ -446,8 +448,8 @@ export default function ChatWindow() {
       const previewUrl = URL.createObjectURL(file);
       setPendingMedia({ file, type: 'video', previewUrl });
       setShowAttachSheet(false);
-    } catch (error: any) {
-      setSendError(error.message || 'Failed to process video');
+    } catch (error: unknown) {
+      setSendError(error instanceof Error ? error.message : 'Failed to process video');
       setTimeout(() => setSendError(null), 4000);
     }
     e.target.value = '';
@@ -484,8 +486,8 @@ export default function ChatWindow() {
 
       setUploadProgress(prev => { const n = { ...prev }; delete n[msgId]; return n; });
       if (previewUrl) URL.revokeObjectURL(previewUrl);
-    } catch (err: any) {
-      setSendError(err.message || 'Failed to send media');
+    } catch (err: unknown) {
+      setSendError(err instanceof Error ? err.message : 'Failed to send media');
       setTimeout(() => setSendError(null), 4000);
     } finally {
       try { mediaValidator.unregisterUpload(uploadId, file.size); } catch { /* ignore */ }
@@ -498,7 +500,7 @@ export default function ChatWindow() {
     setPendingMedia(null);
   };
 
-  const stopVideoRecording = () => {
+  const _stopVideoRecording = () => {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     }
@@ -566,8 +568,8 @@ export default function ChatWindow() {
         });
       }, 1000);
       setShowAttachSheet(false);
-    } catch (err: any) {
-      console.error('❌ Audio recording failed:', err);
+    } catch (err: unknown) {
+      logger.error('chat', `Audio recording failed: ${err}`);
       setSendError('Microphone access denied. Please enable microphone permissions.');
       setTimeout(() => setSendError(null), 4000);
     }
@@ -694,7 +696,7 @@ export default function ChatWindow() {
       mediaValidator.cancelUpload(uploadId);
       mediaValidator.unregisterUpload(uploadId, size);
     } catch (err) {
-      console.warn('Cancel upload failed:', err);
+      logger.warn('chat', `Cancel upload failed: ${err}`);
     }
     setActiveUploads(prev => prev.filter(u => u.uploadId !== uploadId));
   };
@@ -768,7 +770,7 @@ export default function ChatWindow() {
         dialogTitle: 'Share with friends',
       });
     } catch (err) {
-      console.error('Sharing failed:', err);
+      logger.error('chat', `Sharing failed: ${err}`);
     }
     setActiveMenuId(null);
   };
@@ -789,7 +791,7 @@ export default function ChatWindow() {
       };
       reader.readAsDataURL(blob);
     } catch (err) {
-      console.error('Save failed:', err);
+      logger.error('chat', `Save failed: ${err}`);
     }
     setActiveMenuId(null);
   };
@@ -804,11 +806,14 @@ export default function ChatWindow() {
 
   const disappearingActive = chatId ? isDisappearingActive(chatId) : false;
 
+  const isMuted = chatId ? mutedChats.includes(chatId) : false;
+
   const headerMenuItems = [
     ...(contact.isGroup
       ? [
-          { label: 'Group info', action: () => { setShowHeaderMenu(false); navigate(`/app/group/${contact.id}`); } },
-          { label: 'Exit group', action: () => { setShowHeaderMenu(false); navigate(`/app/group/${contact.id}`); } },
+          { label: 'Group info', action: () => { setShowHeaderMenu(false); setContactInfoOpen(true); } },
+          { label: 'Media, links and docs', action: () => { setShowHeaderMenu(false); setContactInfoOpen(true); } },
+          { label: 'Exit group', action: () => { setShowHeaderMenu(false); if (window.confirm('Leave this group?')) { leaveGroup(contact.id).then(() => navigate('/app')); } } },
         ]
       : [
           { label: 'View contact', action: () => { setShowHeaderMenu(false); setContactInfoOpen(true); } },
@@ -819,7 +824,10 @@ export default function ChatWindow() {
       action: () => { setShowHeaderMenu(false); setShowTimerSheet(true); },
     },
     { label: 'Search', action: () => openSearch() },
-    { label: 'Mute notifications', action: () => { setShowHeaderMenu(false); toast.success('Notifications muted for 8 hours'); } },
+    {
+      label: isMuted ? 'Unmute notifications' : 'Mute notifications',
+      action: () => { setShowHeaderMenu(false); toggleMuteChat(chatId!); },
+    },
     { label: 'Clear chat', action: () => { setShowHeaderMenu(false); clearChat(chatId!); } },
   ];
 
@@ -1042,7 +1050,7 @@ export default function ChatWindow() {
           {showSearch && (
             <motion.div
               initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }}
-              className="bg-wa-header border-b border-wa-border shrink-0 overflow-hidden pt-safe"
+              className="bg-wa-header border-b border-wa-border/10 shrink-0 overflow-hidden shadow-header"
             >
               <div className="flex items-center gap-2 px-3 py-2">
                 <button onClick={closeSearch} className="text-[#aebac1] p-1 shrink-0 hover:text-wa-primary transition-colors duration-150" aria-label="Close search"><ArrowLeft size={20} /></button>
@@ -1059,14 +1067,14 @@ export default function ChatWindow() {
           )}
         </AnimatePresence>
 
-        <div className="relative z-30 flex items-center gap-3 px-3 py-2.5 pt-safe bg-wa-header/95 backdrop-blur-md shrink-0 border-b border-wa-border/10">
+        <div className="relative z-30 flex items-center gap-3 px-3 py-3 bg-wa-header/95 backdrop-blur-md shrink-0 border-b border-wa-border/10 shadow-header">
           {isSelectionMode ? (
             <>
-              <button onClick={exitSelectionMode} className="text-wa-header-icon hover:text-wa-primary p-1.5 rounded-full hover:bg-white/5 transition-colors duration-150" aria-label="Exit selection mode"><X size={20} /></button>
+              <button onClick={exitSelectionMode} className="text-wa-header-icon hover:text-wa-primary p-2 rounded-full hover:bg-white/5 transition-spring" aria-label="Exit selection mode"><X size={20} /></button>
               <span className="text-wa-primary flex-1" style={{ fontWeight: 600, fontSize: '0.95rem' }}>{selectedMsgIds.length} selected</span>
               <div className="flex items-center gap-1">
-                <button onClick={handleDeleteSelected} disabled={selectedMsgIds.length === 0} className="p-2 rounded-full text-wa-header-icon hover:text-red-400 hover:bg-white/5 transition-colors duration-150 disabled:opacity-30" aria-label="Delete selected"><Trash2 size={20} /></button>
-                <button onClick={() => setShowForwardSheet(true)} disabled={selectedMsgIds.length === 0} className="p-2 rounded-full text-wa-header-icon hover:text-wa-primary hover:bg-white/5 transition-colors duration-150 disabled:opacity-30" aria-label="Forward selected"><Forward size={20} /></button>
+                <button onClick={handleDeleteSelected} disabled={selectedMsgIds.length === 0} className="p-2 rounded-full text-wa-header-icon hover:text-red-400 hover:bg-white/5 transition-spring disabled:opacity-30" aria-label="Delete selected"><Trash2 size={20} /></button>
+                <button onClick={() => setShowForwardSheet(true)} disabled={selectedMsgIds.length === 0} className="p-2 rounded-full text-wa-header-icon hover:text-wa-primary hover:bg-white/5 transition-spring disabled:opacity-30" aria-label="Forward selected"><Forward size={20} /></button>
                 <button onClick={() => {
                   if (!chatId) return;
                   const myId = currentUser?.userId || 'me';
@@ -1076,21 +1084,21 @@ export default function ChatWindow() {
                   } else {
                     toast.info('Can only star your own messages');
                   }
-                }} disabled={selectedMsgIds.length === 0} className="p-2 rounded-full text-wa-header-icon hover:text-wa-star hover:bg-white/5 transition-colors duration-150 disabled:opacity-30" aria-label="Star selected"><Star size={20} /></button>
+                }} disabled={selectedMsgIds.length === 0} className="p-2 rounded-full text-wa-header-icon hover:text-wa-star hover:bg-white/5 transition-spring disabled:opacity-30" aria-label="Star selected"><Star size={20} /></button>
                 <button onClick={() => {
                   const text = selectedMsgIds.map(id => chatMessages.find(m => m.id === id)?.content || '').join('\n');
                   navigator.clipboard.writeText(text);
                   toast.success('Messages copied');
-                }} disabled={selectedMsgIds.length === 0} className="p-2 rounded-full text-wa-header-icon hover:text-wa-primary hover:bg-white/5 transition-colors duration-150 disabled:opacity-30" aria-label="Copy selected"><Copy size={20} /></button>
+                }} disabled={selectedMsgIds.length === 0} className="p-2 rounded-full text-wa-header-icon hover:text-wa-primary hover:bg-white/5 transition-spring disabled:opacity-30" aria-label="Copy selected"><Copy size={20} /></button>
               </div>
             </>
           ) : (
             <>
-              <button onClick={handleBack} className="text-wa-header-icon hover:text-wa-primary p-1.5 rounded-full hover:bg-white/5 transition-colors duration-150" aria-label="Go back to chats"><ArrowLeft size={20} /></button>
-          <button onClick={() => setContactInfoOpen(!contactInfoOpen)} className="flex items-center gap-3 flex-1 min-w-0 hover:opacity-80 transition-opacity duration-150">
+              <button onClick={handleBack} className="text-wa-header-icon hover:text-wa-primary p-2 rounded-full hover:bg-white/5 transition-spring" aria-label="Go back to chats"><ArrowLeft size={20} /></button>
+          <button onClick={() => setContactInfoOpen(!contactInfoOpen)} className="flex items-center gap-3 flex-1 min-w-0 press-effect">
       <div className="relative w-fit">
               <Avatar src={contact.avatar} name={contact.name} color={contact.avatarColor} size={40} />
-              {contact.isOnline && <motion.div initial={{ scale: 0 }} animate={{ scale: 1 }} transition={{ type: 'spring', damping: 20, stiffness: 400 }} className="absolute bottom-0.5 right-0.5 w-2.5 h-2.5 rounded-full bg-wa-accent border-2 border-wa-header" />}
+              {contact.isOnline && <motion.div initial={{ scale: 0 }} animate={{ scale: 1 }} transition={{ type: 'spring', damping: 20, stiffness: 400 }} className="absolute bottom-0.5 right-0.5 w-2.5 h-2.5 rounded-full bg-wa-online border-2 border-wa-header" />}
             </div>
             <div className="min-w-0 text-left">
               <p className="text-wa-primary truncate" style={{ fontWeight: 600, fontSize: '0.95rem', letterSpacing: '-0.2px' }}>{contact.name}</p>
@@ -1108,7 +1116,7 @@ export default function ChatWindow() {
           </button>
           <div className="flex items-center gap-1">
             <div className="relative" ref={menuRef}>
-              <button onClick={() => setShowHeaderMenu(v => !v)} className={`p-2 rounded-full hover:bg-white/5 transition-colors duration-150 ${showHeaderMenu ? 'text-wa-primary bg-white/5' : 'text-wa-header-icon hover:text-wa-primary'}`} aria-label="Chat options" aria-expanded={showHeaderMenu}><MoreVertical size={20} /></button>
+              <button onClick={() => setShowHeaderMenu(v => !v)} className={`p-2 rounded-full hover:bg-white/5 transition-spring ${showHeaderMenu ? 'text-wa-primary bg-white/5' : 'text-wa-header-icon hover:text-wa-primary'}`} aria-label="Chat options" aria-expanded={showHeaderMenu}><MoreVertical size={20} /></button>
               {showHeaderMenu && (
                 <div className="absolute right-0 top-full mt-1 w-52 bg-wa-menu-bg/95 backdrop-blur-xl rounded-xl shadow-xl overflow-hidden z-50 border border-wa-border/40">
                   {headerMenuItems.map(item => (
@@ -1168,7 +1176,7 @@ export default function ChatWindow() {
 
         <div
           ref={messagesContainerRef}
-          className="flex-1 overflow-y-auto overflow-x-hidden py-1 px-1 scrollbar-thin"
+          className="flex-1 flex flex-col overflow-y-auto overflow-x-hidden py-1 px-1 scrollbar-thin"
           style={{ backgroundImage: `url("data:image/svg+xml,%3Csvg width='60' height='60' viewBox='0 0 60 60' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%23ffffff' fill-opacity='0.015'%3E%3Cpath d='M36 34v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zm0-30V0h-2v4h-4v2h4v4h2V6h4V4h-4zM6 34v-4H4v4H0v2h4v4h2v-4h4v-2H6zM6 4V0H4v4H0v2h4v4h2V6h4V4H6z'/%3E%3C%2Fg%3E%3C%2Fg%3E%3C%2Fsvg%3E")`, backgroundColor: 'var(--wa-bg-main)' }}
           onClick={() => { setShowAttachSheet(false); setShowEmojiPicker(false); setShowHeaderMenu(false); }}
         >
@@ -1392,7 +1400,7 @@ export default function ChatWindow() {
           )}
         </AnimatePresence>
 
-        {!isSelectionMode && <div className="relative flex items-end gap-2 px-3 py-2.5 bg-wa-header shrink-0 border-t border-wa-border/5">
+        {!isSelectionMode && <div className="relative flex items-end gap-2 px-3 py-2.5 pb-safe bg-wa-header shrink-0 border-t border-wa-border/10">
           {sendError && (
             <motion.div
               initial={{ opacity: 0, y: -10 }}
@@ -1645,14 +1653,16 @@ export default function ChatWindow() {
   );
 }
 
-function formatDateSep(timestamp: any): string {
+export default memo(ChatWindow);
+
+function formatDateSep(timestamp: FirestoreTimestamp): string {
   let date: Date;
-  if (typeof timestamp?.toDate === 'function') {
-    date = timestamp.toDate();
-  } else if (typeof timestamp?.seconds === 'number') {
-    date = new Date(timestamp.seconds * 1000);
+  if (typeof timestamp === 'object' && timestamp !== null && 'toDate' in timestamp) {
+    date = (timestamp as { toDate: () => Date }).toDate();
+  } else if (typeof timestamp === 'object' && timestamp !== null && 'seconds' in timestamp) {
+    date = new Date((timestamp as { seconds: number }).seconds * 1000);
   } else {
-    date = new Date(timestamp);
+    date = new Date(timestamp as string | number);
   }
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -1671,8 +1681,8 @@ function formatDateSep(timestamp: any): string {
 
 interface MessageBubbleProps {
   message: Message;
-  contact: any;
-  contacts: any[];
+  contact: Contact | null;
+  contacts: Contact[];
   showAvatar: boolean;
   showSenderName?: boolean;
   isGroup?: boolean;
@@ -1694,7 +1704,7 @@ const MessageBubble = React.memo(function MessageBubble({ message, contact, cont
   const { currentUser } = useApp();
   const isMe = message.senderId === 'me' || message.senderId === currentUser?.userId;
   const isSystem = message.senderId === 'system';
-  const senderContact = !isMe && !isSystem && isGroup ? contacts.find((c: any) => c.id === message.senderId) : null;
+  const senderContact = !isMe && !isSystem && isGroup ? contacts.find((c: Contact) => c.id === message.senderId) : null;
   const displayContact = senderContact || contact;
 
   const x = useMotionValue(0);
@@ -1726,7 +1736,7 @@ const MessageBubble = React.memo(function MessageBubble({ message, contact, cont
     };
   }, []);
 
-  const handleDragEnd = (_: any, info: any) => {
+  const handleDragEnd = (_: unknown, info: { offset: { x: number } }) => {
     if (info.offset.x > 35 && !swipeTriggered) {
       setSwipeTriggered(true);
       onReply(message);
@@ -1775,7 +1785,7 @@ const MessageBubble = React.memo(function MessageBubble({ message, contact, cont
         </div>
       )}
 
-      {!isMe && isGroup && (
+      {!isMe && isGroup && displayContact && (
         <div className="w-7 shrink-0 self-end mb-0.5">
           {showAvatar && <Avatar src={displayContact.avatar} name={displayContact.name} color={displayContact.avatarColor} size={28} />}
         </div>
@@ -1789,7 +1799,7 @@ const MessageBubble = React.memo(function MessageBubble({ message, contact, cont
         dragElastic={0.4}
         dragSnapToOrigin
         transition={{ type: 'spring', damping: 20, stiffness: 300, mass: 0.8 }}
-        onDrag={isSelectionMode ? undefined : ((_: any, info: any) => x.set(info.offset.x))}
+        onDrag={isSelectionMode ? undefined : ((_: unknown, info: { offset: { x: number } }) => x.set(info.offset.x))}
         onDragEnd={isSelectionMode ? undefined : handleDragEnd}
         onPointerDown={isSelectionMode ? undefined : handlePointerDown}
         onPointerUp={isSelectionMode ? undefined : handlePointerUp}
@@ -1814,7 +1824,7 @@ const MessageBubble = React.memo(function MessageBubble({ message, contact, cont
 
         {isImage && message.imageUrl && (
           <div className={`relative overflow-hidden ${isImageOnly ? (isMe ? 'rounded-2xl rounded-br-sm' : 'rounded-2xl rounded-bl-sm') : 'rounded-xl mt-0.5'}`} style={isImageOnly ? {} : { maxWidth: '240px' }} onClick={() => onImageClick?.(message.imageUrl!)}>
-            <LocalMedia fileId={message.imageUrl} mediaType="image" senderId={message.senderId} contactId={contact.id} isImageOnly={isImageOnly} message={message} isMe={isMe} />
+            <LocalMedia fileId={message.imageUrl} mediaType="image" senderId={message.senderId} contactId={contact?.id ?? ''} isImageOnly={isImageOnly} message={message} isMe={isMe} />
           </div>
         )}
         
@@ -1830,7 +1840,7 @@ const MessageBubble = React.memo(function MessageBubble({ message, contact, cont
               const label = target.querySelector('.doc-label');
               if (label) label.textContent = 'Opening...';
               try {
-                const otherParty = isMe ? contact.id : message.senderId;
+                const otherParty = isMe ? contact?.id ?? '' : message.senderId;
                 const { retrieveDecryptedMedia } = await import('../../utils/encryptedChunkedMedia');
                 const result = await retrieveDecryptedMedia(message.imageUrl, currentUser.userId, otherParty);
                 const ext = filename.split('.').pop()?.toLowerCase() || '';
@@ -1839,7 +1849,7 @@ const MessageBubble = React.memo(function MessageBubble({ message, contact, cont
                 const blob = new Blob([result.data.buffer as ArrayBuffer], { type: mime });
                 const url = URL.createObjectURL(blob);
                 if (ext === 'pdf' || ext === 'txt') {
-                  window.open(url, '_blank');
+                  window.open(url, '_blank', 'noopener,noreferrer');
                 } else {
                   const a = document.createElement('a');
                   a.href = url; a.download = filename; document.body.appendChild(a); a.click();
@@ -1847,7 +1857,7 @@ const MessageBubble = React.memo(function MessageBubble({ message, contact, cont
                 }
                 setTimeout(() => URL.revokeObjectURL(url), 10000);
               } catch (err) {
-                console.warn('⚠️ Failed to open document:', err);
+                logger.warn('chat', `Failed to open document: ${err}`);
                 if (label) label.textContent = 'Failed to open';
                 setTimeout(() => { if (label) label.textContent = 'Tap to open'; }, 3000);
               }
@@ -1861,7 +1871,7 @@ const MessageBubble = React.memo(function MessageBubble({ message, contact, cont
 
         {message.type === 'video' && message.imageUrl && (
             <div className={`relative overflow-hidden ${isVideoOnly ? (isMe ? 'rounded-2xl rounded-br-sm' : 'rounded-2xl rounded-bl-sm') : 'rounded-xl mt-0.5'}`} style={isVideoOnly ? {} : { maxWidth: '240px' }} onClick={() => onVideoClick?.(message.imageUrl!)}>
-              <LocalMedia fileId={message.imageUrl} mediaType="video" senderId={message.senderId} contactId={contact.id} isImageOnly={isVideoOnly} message={message} isMe={isMe} onVideoClick={onVideoClick} />
+              <LocalMedia fileId={message.imageUrl} mediaType="video" senderId={message.senderId} contactId={contact?.id ?? ''} isImageOnly={isVideoOnly} message={message} isMe={isMe} onVideoClick={onVideoClick} />
             </div>
         )}
 
@@ -1870,7 +1880,7 @@ const MessageBubble = React.memo(function MessageBubble({ message, contact, cont
         {message.type === 'audio' && message.imageUrl && (
           <div className="flex items-center gap-2.5 py-1" style={{ minWidth: '200px', maxWidth: '260px' }}>
             <div className="w-10 h-10 bg-wa-accent/15 rounded-xl flex items-center justify-center shrink-0"><Mic size={18} className="text-wa-accent" /></div>
-            <LocalMedia fileId={message.imageUrl} mediaType="audio" senderId={message.senderId} contactId={contact.id} isImageOnly={false} message={message} isMe={isMe} />
+            <LocalMedia fileId={message.imageUrl} mediaType="audio" senderId={message.senderId} contactId={contact?.id ?? ''} isImageOnly={false} message={message} isMe={isMe} />
           </div>
         )}
 
@@ -1999,7 +2009,16 @@ export function getReplyPreviewText(message: Message): string {
   return 'Message';
 }
 
-function LocalMedia({ fileId, mediaType, senderId, contactId, isImageOnly, message, isMe, onVideoClick }: any) {
+function LocalMedia({ fileId, mediaType, senderId, contactId, isImageOnly, message, isMe, onVideoClick }: {
+  fileId: string;
+  mediaType: string;
+  senderId: string;
+  contactId: string;
+  isImageOnly: boolean;
+  message: Message;
+  isMe: boolean;
+  onVideoClick?: (url: string) => void;
+}) {
   const { currentUser } = useApp();
   const [url, setUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -2015,29 +2034,29 @@ function LocalMedia({ fileId, mediaType, senderId, contactId, isImageOnly, messa
       if (!currentUser || cancelled) return;
       const otherParty = (isMe || senderId === currentUser.userId) ? contactId : senderId;
       try {
-        const decryptedUrl = await loadMediaWithCache(fileId, mediaType, currentUser.userId, otherParty);
+        const decryptedUrl = await loadMediaWithCache(fileId, mediaType as 'image' | 'video' | 'audio' | 'document', currentUser.userId, otherParty);
         if (!cancelled) setUrl(decryptedUrl);
 
         // Trigger server cleanup after successful local cache
         if (message.totalChunks && message.totalChunks > 0) {
-          import('../../utils/socketChunkRelay').then(({ deleteChunksFromServer }) => {
-            deleteChunksFromServer(fileId).catch(() => {});
+          import('../../utils/socketChunkRelay').then(({ deleteVeillFromServer }) => {
+            deleteVeillFromServer(fileId);
           }).catch(() => {});
         }
       } catch (err) {
         // Race condition: sender's server upload may not have completed yet.
         // Retry after a short delay to wait for upload propagation.
         if (attempt < MAX_RETRIES && !cancelled) {
-          console.log(`🔄 Media not available yet (attempt ${attempt + 1}/${MAX_RETRIES}), retrying in ${RETRY_DELAY_MS}ms...`);
+          logger.info('chat', `Media not available yet (attempt ${attempt + 1}/${MAX_RETRIES}), retrying in ${RETRY_DELAY_MS}ms...`);
           setTimeout(() => resolve(attempt + 1), RETRY_DELAY_MS);
           return; // Don't setLoading(false) yet — still retrying
         }
-        console.warn('⚠️ Media resolution failed after retries:', err);
+        logger.warn('chat', `Media resolution failed after retries: ${err}`);
       } finally { if (!cancelled) setLoading(false); }
     };
     resolve();
     return () => { cancelled = true; };
-  }, [fileId, currentUser, isMe, contactId, senderId, mediaType]);
+  }, [fileId, currentUser, isMe, contactId, senderId, mediaType, message.totalChunks]);
 
   useEffect(() => {
     if (mediaType !== 'video' || !url) return;

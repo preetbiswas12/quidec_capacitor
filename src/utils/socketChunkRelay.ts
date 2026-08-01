@@ -1,163 +1,77 @@
 /**
- * Socket.IO Chunk Relay
- * Replaces cloudinaryRelay for encrypted chunk storage.
- * Chunks are stored on the server via Socket.IO binary transfer.
- * Metadata is stored in Firestore (same as before).
+ * Socket.IO .veill File Relay
+ * Replaces the old chunk relay system.
+ * Sends encrypted .veill files via Socket.IO.
+ * Server stores .veill blobs on disk — never sees plaintext.
+ *
+ * Uses Socket.IO ack callback (not event) for upload confirmation.
  */
 
-import { doc, setDoc, getDoc } from 'firebase/firestore';
-import { db } from './firebase';
 import { socketService } from './socketService';
-import { sanitizePathComponent } from './services/shared';
-
-const FIRESTORE_PATH = 'mediaChunkRelay';
-
-export interface UploadResult {
-  publicId: string;
-  secureUrl: string;
-  bytes: number;
-}
-
-interface ChunkMetadata {
-  fileId: string;
-  chunkIndex: number;
-  totalChunks: number;
-  chunkHash: string;
-  chunkSize: number;
-  mediaType: string;
-  originalName?: string;
-  timestamp: number;
-  keyVersion?: number;
-  encryption: {
-    algorithm: string;
-    iv: string;
-    salt: string;
-  };
-}
 
 /**
- * Upload an encrypted chunk to the server via Socket.IO.
- * The server stores it temporarily until the recipient downloads it.
+ * Upload a .veill file to the server via Socket.IO.
+ * The .veill file is already encrypted client-side.
+ * Server responds via ack callback — no separate event needed.
  */
-export async function uploadChunkToServer(
-  chunkDataBase64: string,
+export async function uploadVeillToServer(
+  veillDataBase64: string,
   fileId: string,
-  chunkIndex: number
-): Promise<UploadResult> {
-  const path = `${sanitizePathComponent(fileId)}/chunk_${chunkIndex}`;
-
-  // Emit chunk to server — server stores it temporarily
-  socketService.emit('chunk-relay-upload', {
-    path,
+  recipientUid: string,
+  mimeType: string,
+  fileName: string,
+  fileSize: number
+): Promise<{ success: boolean; fileId: string }> {
+  const response = await socketService.request('veill-upload', {
     fileId,
-    chunkIndex,
-    data: chunkDataBase64,
-  });
+    recipientUid,
+    mimeType,
+    fileName,
+    fileSize,
+    data: veillDataBase64,
+  }, 30_000) as { success: boolean; fileId: string; error?: string };
 
-  return {
-    publicId: path,
-    secureUrl: `socket://${path}`,
-    bytes: chunkDataBase64.length,
-  };
+  if (!response.success) {
+    throw new Error(response.error || 'veill-upload failed');
+  }
+
+  return response;
 }
 
 /**
- * Upload chunk metadata to Firestore.
- * Receiver fetches this to know totalChunks, mediaType, encryption params.
+ * Request a .veill file from the server.
+ * Returns the base64-encoded .veill data.
  */
-export async function uploadChunkMetadata(
-  chunksMetadata: ChunkMetadata[],
-  fileId: string
-): Promise<UploadResult> {
-  const path = `${FIRESTORE_PATH}/${sanitizePathComponent(fileId)}`;
-
-  await setDoc(doc(db, path), {
-    metadata: JSON.stringify(chunksMetadata),
-    fileId,
-    chunkCount: chunksMetadata.length,
-    updatedAt: Date.now(),
-  });
-
-  return {
-    publicId: path,
-    secureUrl: `firestore://${path}`,
-    bytes: JSON.stringify(chunksMetadata).length,
-  };
-}
-
-/**
- * Fetch a chunk from the server via Socket.IO request.
- * Returns base64-encoded encrypted chunk data.
- */
-export async function fetchChunkFromServer(
-  fileId: string,
-  chunkIndex: number
-): Promise<string> {
+export async function fetchVeillFromServer(fileId: string): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const timeout = setTimeout(() => {
       unsub();
-      reject(new Error(`Chunk fetch timeout for ${fileId}/${chunkIndex}`));
+      reject(new Error(`veill-request timeout for ${fileId}`));
     }, 15000);
 
-    const unsub = socketService.on('chunk-relay-data', (data: any) => {
-      if (data.fileId === fileId && data.chunkIndex === chunkIndex) {
+    const unsub = socketService.on('veill-receive', (data: unknown) => {
+      const d = data as Record<string, unknown>;
+      if (d.fileId === fileId) {
         clearTimeout(timeout);
         unsub();
-        resolve(data.data);
+        resolve(d.data as string);
       }
     });
 
-    socketService.emit('chunk-relay-request', {
-      fileId,
-      chunkIndex,
-    });
+    socketService.emit('veill-request', { fileId });
   });
 }
 
 /**
- * Fetch chunk metadata from Firestore.
- * Returns the full metadata array for all chunks.
+ * Delete a .veill file from the server after local cache confirmed.
  */
-export async function fetchMetadataFromServer(
-  fileId: string
-): Promise<ChunkMetadata[]> {
-  const path = `${FIRESTORE_PATH}/${sanitizePathComponent(fileId)}`;
-  const snap = await getDoc(doc(db, path));
-
-  if (!snap.exists()) {
-    throw new Error(`Metadata not found for ${fileId}`);
-  }
-
-  const data = snap.data();
-  return JSON.parse(data.metadata);
+export function deleteVeillFromServer(fileId: string): void {
+  socketService.emit('veill-delete', { fileId });
 }
 
 /**
- * Check if the Socket.IO chunk relay is available.
+ * Check if the Socket.IO relay is available.
  */
-export function isChunkRelayConfigured(): boolean {
-  return socketService.isConnected();
-}
-
-/**
- * Delete chunks from server (fire-and-forget after local cache confirmed).
- */
-export async function deleteChunksFromServer(fileId: string): Promise<void> {
-  socketService.emit('chunk-relay-delete', { fileId });
-}
-
-/**
- * Delete multiple file chunks from server.
- */
-export async function deleteMultipleFileChunks(fileIds: string[]): Promise<void> {
-  for (const fileId of fileIds) {
-    socketService.emit('chunk-relay-delete', { fileId });
-  }
-}
-
-/**
- * Get the server path for a chunk (for logging/debugging).
- */
-export function getChunkServerPath(fileId: string, chunkIndex: number): string {
-  return `${FIRESTORE_PATH}/${sanitizePathComponent(fileId)}/chunk_${chunkIndex}`;
+export function isVeillRelayConfigured(): boolean {
+  return socketService.connected ?? false;
 }

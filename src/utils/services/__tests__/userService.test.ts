@@ -332,7 +332,6 @@ describe('deleteUserAccount', () => {
 
   it('deletes sent friend requests', async () => {
     const mockBatch = setupBatchMock();
-    const sentDelete = vi.fn();
     mockGetDocs
       .mockResolvedValueOnce({
         forEach: (cb: (doc: any) => void) => {
@@ -366,7 +365,7 @@ describe('deleteUserAccount', () => {
   });
 
   it('deletes RTDB presence', async () => {
-    const mockBatch = setupBatchMock();
+    const _mockBatch = setupBatchMock();
     mockGetDocs
       .mockResolvedValueOnce({ forEach: vi.fn() })
       .mockResolvedValueOnce({ forEach: vi.fn() });
@@ -391,7 +390,7 @@ describe('deleteUserAccount', () => {
   });
 
   it('throws on RTDB removal error', async () => {
-    const mockBatch = setupBatchMock();
+    const _mockBatch = setupBatchMock();
     mockGetDocs
       .mockResolvedValueOnce({ forEach: vi.fn() })
       .mockResolvedValueOnce({ forEach: vi.fn() });

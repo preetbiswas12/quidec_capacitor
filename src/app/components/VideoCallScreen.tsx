@@ -3,12 +3,13 @@ import { useParams, useNavigate } from 'react-router';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   PhoneOff, Mic, MicOff, Video, VideoOff, RotateCcw,
-  Volume2, VolumeX, MessageSquare, Users, RefreshCw,
+  Volume2, VolumeX, Users, RefreshCw,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useSocketCall } from '../../utils/hooks/useSocketCall';
-import { openviduClient } from '../../utils/openviduClient';
-import Avatar from './Avatar';
+import { livekitClient } from '../../utils/livekitClient';
+import { toast } from 'sonner';
+import logger from '../../utils/logger';
 
 interface VideoCallScreenProps {
   callId?: string;
@@ -24,7 +25,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
   const navigate = useNavigate();
   const { currentUser, contacts, saveCallRecord } = useApp();
 
-  const callId = props.callId || routeCallId || `call_${Date.now()}`;
+  const _callId = props.callId || routeCallId || `call_${Date.now()}`;
   const remoteUserId = props.remotePeerId || routeRemoteId;
   const isIncoming = props.isIncoming !== undefined ? props.isIncoming : new URLSearchParams(window.location.search).get('received') === 'true';
 
@@ -88,7 +89,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
     } else if (activeCall.status === 'ended') {
       setCallState('ended');
     }
-  }, [activeCall?.status]);
+  }, [activeCall?.status, activeCall]);
 
   /**
    * Sync duration from hook
@@ -141,7 +142,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
       if (navigateTimerRef.current) clearTimeout(navigateTimerRef.current);
       navigateTimerRef.current = setTimeout(() => navigate(-1), 2000);
     }
-  }, [callState]);
+  }, [callState, currentUser, isIncoming, navigate, remoteUserId, saveCallRecord]);
 
   /**
    * Start the call on mount
@@ -162,7 +163,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
     return () => {
       if (navigateTimerRef.current) clearTimeout(navigateTimerRef.current);
     };
-  }, [currentUser?.userId, remoteUserId, isIncoming]);
+  }, [currentUser?.userId, remoteUserId, isIncoming, acceptCall, activeCall?.callId, currentUser, initiateCall]);
 
   /**
    * Handle call rejection
@@ -173,7 +174,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
     }
     setCallState('ended');
     navigate(-1);
-  }, [activeCall?.callId, navigate]);
+  }, [activeCall?.callId, navigate, rejectCall]);
 
   /**
    * Handle call termination
@@ -198,7 +199,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
   }, [toggleVideo]);
 
   /**
-   * Flip camera — replace the video track via OpenVidu publisher
+   * Flip camera — replace the video track via LiveKit room
    */
   const handleFlipCamera = useCallback(async () => {
     try {
@@ -214,14 +215,17 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
 
       const newVideoTrack = newStream.getVideoTracks()[0];
       if (newVideoTrack) {
-        // Replace track via OpenVidu publisher
-        const publisher = openviduClient.getPublisher();
-        if (publisher) {
-          // Stop old video track
-          const oldTrack = publisher.stream.getMediaStream()?.getVideoTracks()[0];
-          if (oldTrack) oldTrack.stop();
-          // Publish new track
-          publisher.publishTrack(newVideoTrack);
+        const state = livekitClient.getState();
+        if (state.room) {
+          // Unpublish old camera track, publish new one
+          const localPubs = state.room.localParticipant.trackPublications;
+          for (const [, pub] of localPubs) {
+            if (pub.source === 'camera' || String(pub.source) === '1') {
+              state.room.localParticipant.unpublishTrack(pub.track as Parameters<typeof state.room.localParticipant.unpublishTrack>[0]);
+              break;
+            }
+          }
+          state.room.localParticipant.publishTrack(newVideoTrack, { source: 'camera' } as Record<string, unknown>);
         }
 
         if (localVideoRef.current) {
@@ -230,7 +234,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
         setIsFrontCamera(!isFrontCamera);
       }
     } catch (err) {
-      console.error('Failed to flip camera:', err);
+      logger.error('VideoCallScreen', 'Failed to flip camera:', err);
     }
   }, [isFrontCamera]);
 
@@ -251,8 +255,13 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
       if (timerRef.current) clearInterval(timerRef.current);
       if (controlsTimerRef.current) clearTimeout(controlsTimerRef.current);
       if (navigateTimerRef.current) clearTimeout(navigateTimerRef.current);
+
+      const localStream = hookLocalStream;
+      if (localStream) {
+        localStream.getTracks().forEach(track => track.stop());
+      }
     };
-  }, []);
+  }, [hookLocalStream]);
 
   /**
    * Start timer when call is connected
@@ -280,7 +289,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
           <h2 className="text-white text-xl font-bold mb-2">Call Error</h2>
           <p className="text-white/60 mb-6">{errorMessage || 'An error occurred during the call'}</p>
           <button
-            onClick={() => navigate(-1)}
+            onClick={() => { handleEndCall(); navigate(-1); }}
             className="px-6 py-3 bg-red-500 text-white rounded-full font-semibold hover:bg-red-600 transition-colors"
           >
             Go Back
@@ -382,6 +391,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
           <motion.button
             whileTap={{ scale: 0.9 }}
             onClick={() => activeCall?.callId && acceptCall(activeCall.callId)}
+            aria-label="Accept video call"
             className="w-16 h-16 bg-wa-accent rounded-full flex items-center justify-center shadow-2xl hover:bg-[#06cf9c] transition-colors"
           >
             <Video size={28} className="text-white" />
@@ -389,6 +399,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
           <motion.button
             whileTap={{ scale: 0.9 }}
             onClick={handleRejectCall}
+            aria-label="Reject call"
             className="w-16 h-16 bg-red-500 rounded-full flex items-center justify-center shadow-2xl hover:bg-red-600 transition-colors"
           >
             <PhoneOff size={28} className="text-white" />
@@ -511,7 +522,8 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
           >
             <div className="flex items-center justify-between">
               <button
-                onClick={() => navigate(-1)}
+                onClick={() => { handleEndCall(); navigate(-1); }}
+                aria-label="Close call"
                 className="text-white/80 hover:text-white p-2 rounded-full hover:bg-white/10 transition-colors"
               >
                 ✕
@@ -520,7 +532,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
                 <p className="text-white font-semibold">{remoteContact?.name || 'Unknown'}</p>
                 <p className="text-wa-accent text-sm">{formatDuration(duration)}</p>
               </div>
-              <button className="text-white/80 hover:text-white p-2 rounded-full hover:bg-white/10 transition-colors">
+              <button onClick={() => toast.info('Participants: You' + (remoteContact?.name ? `, ${remoteContact.name}` : ''))} className="text-white/80 hover:text-white p-2 rounded-full hover:bg-white/10 transition-colors">
                 <Users size={20} />
               </button>
             </div>
@@ -565,6 +577,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
               <motion.button
                 whileTap={{ scale: 0.9 }}
                 onClick={toggleMute}
+                aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
                 className={`w-14 h-14 rounded-full flex items-center justify-center transition-colors ${
                   isMuted ? 'bg-red-500/80 text-white' : 'bg-white/20 text-white'
                 }`}
@@ -575,6 +588,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
               <motion.button
                 whileTap={{ scale: 0.9 }}
                 onClick={handleToggleCamera}
+                aria-label={isCameraOff ? 'Turn camera on' : 'Turn camera off'}
                 className={`w-14 h-14 rounded-full flex items-center justify-center transition-colors ${
                   isCameraOff ? 'bg-red-500/80 text-white' : 'bg-white/20 text-white'
                 }`}
@@ -585,6 +599,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
               <motion.button
                 whileTap={{ scale: 0.9 }}
                 onClick={() => setIsSpeakerOn(!isSpeakerOn)}
+                aria-label={isSpeakerOn ? 'Turn speaker off' : 'Turn speaker on'}
                 className={`w-14 h-14 rounded-full flex items-center justify-center transition-colors ${
                   isSpeakerOn ? 'bg-white/20 text-white' : 'bg-red-500/80 text-white'
                 }`}
@@ -595,6 +610,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
               <motion.button
                 whileTap={{ scale: 0.9 }}
                 onClick={handleFlipCamera}
+                aria-label="Flip camera"
                 className="w-14 h-14 bg-white/20 text-white rounded-full flex items-center justify-center hover:bg-white/30 transition-colors"
               >
                 <RotateCcw size={22} />
@@ -606,6 +622,7 @@ export default function VideoCallScreen(props: VideoCallScreenProps) {
               <motion.button
                 whileTap={{ scale: 0.9 }}
                 onClick={handleEndCall}
+                aria-label="End call"
                 className="w-16 h-16 bg-red-500 rounded-full flex items-center justify-center shadow-xl hover:bg-red-600 transition-colors"
               >
                 <PhoneOff size={28} className="text-white" />

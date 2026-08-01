@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router';
 import { useApp } from '../context/AppContext';
+import logger from '../../utils/logger';
 import { authService } from '../../utils/firebaseServices';
 import { motion, AnimatePresence } from 'motion/react';
 import { Mail, Shield, Check, Loader2, ArrowLeft, RefreshCw, LogOut } from 'lucide-react';
@@ -16,7 +17,7 @@ export default function EmailVerification() {
 
   // Auto-refresh when verified
   useEffect(() => {
-    let interval: any;
+    let interval: ReturnType<typeof setInterval>;
     if (needsVerification && !verified) {
       interval = setInterval(async () => {
         try {
@@ -31,9 +32,9 @@ export default function EmailVerification() {
               navigate('/app', { replace: true });
             }, 2000);
           }
-        } catch (err: any) {
-          console.error('Error checking verification:', err);
-          if (err.code === 'auth/user-token-expired') {
+        } catch (err: unknown) {
+          logger.error('EmailVerification', 'Error checking verification:', err);
+          if (err && typeof err === 'object' && 'code' in err && (err as { code: string }).code === 'auth/user-token-expired') {
             clearInterval(interval);
             logout();
           }
@@ -43,7 +44,7 @@ export default function EmailVerification() {
     return () => {
       if (interval) clearInterval(interval);
     };
-  }, [needsVerification, verified, navigate]);
+  }, [needsVerification, verified, navigate, logout]);
 
   const handleManualVerify = async () => {
     setVerifying(true);
@@ -60,8 +61,8 @@ export default function EmailVerification() {
       } else {
         setError('Email not verified yet. Please check your inbox and click the link.');
       }
-    } catch (err: any) {
-      if (err.code === 'auth/user-token-expired') {
+    } catch (err: unknown) {
+      if (err && typeof err === 'object' && 'code' in err && (err as { code: string }).code === 'auth/user-token-expired') {
         logout();
       } else {
         setError('Verification check failed. Please try again.');
@@ -77,8 +78,8 @@ export default function EmailVerification() {
     try {
       await authService.resendEmailVerification();
       setTimeout(() => setResendSent(false), 5000);
-    } catch (err: any) {
-      setError(err.message || 'Failed to resend. Please wait a minute and try again.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to resend. Please wait a minute and try again.');
       setResendSent(false);
     }
   };

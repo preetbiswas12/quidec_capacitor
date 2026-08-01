@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('../firebase', () => ({
   db: {},
@@ -65,7 +65,7 @@ function mockFirestoreDoc(data: any, exists = true) {
   return { data: () => data, exists: () => exists } as any;
 }
 
-function stubFirestoreDocs(data: any, exists = true) {
+function _stubFirestoreDocs(data: any, exists = true) {
   vi.mocked(getDoc).mockResolvedValue(mockFirestoreDoc(data, exists));
 }
 

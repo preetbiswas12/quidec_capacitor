@@ -6,11 +6,11 @@
 
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem'
 import {
-  saveEncryptedMediaChunks,
+  saveEncryptedMedia,
   retrieveDecryptedMedia,
-  deleteEncryptedMedia,
 } from './encryptedChunkedMedia'
-import { messageDb, getConversationId, EncryptedMessageRecord } from './messageDatabase'
+import { messageDb } from './messageDatabase'
+import logger from './logger'
 
 /**
  * Migrate existing media file to encrypted chunked storage
@@ -28,7 +28,7 @@ export async function migrateMediaFile(
   success: boolean
 }> {
   try {
-    console.log(`🔄 Migrating media from ${oldFilePath}...`)
+    logger.info('migration', `🔄 Migrating media from ${oldFilePath}...`)
 
     // Read old file
     const fileData = await Filesystem.readFile({
@@ -44,27 +44,26 @@ export async function migrateMediaFile(
         .map((c) => c.charCodeAt(0))
     )
 
-    // Save as encrypted chunks
-    const result = await saveEncryptedMediaChunks(
+    // Save as encrypted .veill
+    const result = await saveEncryptedMedia(
       binaryData,
       mediaType,
+      'application/octet-stream',
+      oldFilePath.split('/').pop() || 'unknown',
       user1,
-      user2,
-      oldFilePath.split('/').pop()
+      user2
     )
 
-    console.log(
-      `✅ Migration complete: ${result.totalChunks} chunks created for ${result.fileId}`
-    )
+    logger.info('migration', `✅ Migration complete: .veill created for ${result.fileId}`)
 
     return {
       fileId: result.fileId,
       oldPath: oldFilePath,
-      chunksCreated: result.totalChunks,
+      chunksCreated: 1, // .veill is a single file
       success: true,
     }
   } catch (err) {
-    console.error('❌ Migration failed:', err)
+    logger.error('migration', '❌ Migration failed:', err)
     return {
       fileId: '',
       oldPath: oldFilePath,
@@ -99,7 +98,7 @@ export async function batchMigrateMedia(
         success: result.success,
       })
     } catch (err) {
-      console.error(`Failed to migrate ${path}:`, err)
+      logger.error('migration', `Failed to migrate ${path}:`, err)
       results.push({
         oldPath: path,
         newFileId: null,
@@ -119,14 +118,14 @@ export async function exportMediaToFile(
   user1: string,
   user2: string,
   outputPath: string,
-  mediaType: 'image' | 'video' | 'audio'
+  _mediaType: 'image' | 'video' | 'audio'
 ): Promise<{
   success: boolean
   outputPath: string
   fileSize: number
 }> {
   try {
-    console.log(`📤 Exporting media ${fileId} to ${outputPath}...`)
+    logger.info('migration', `📤 Exporting media ${fileId} to ${outputPath}...`)
 
     // Decrypt media
     const result = await retrieveDecryptedMedia(fileId, user1, user2)
@@ -150,7 +149,7 @@ export async function exportMediaToFile(
       encoding: Encoding.UTF8,
     })
 
-    console.log(`✅ Media exported successfully to ${outputPath}`)
+    logger.info('migration', `✅ Media exported successfully to ${outputPath}`)
 
     return {
       success: true,
@@ -158,7 +157,7 @@ export async function exportMediaToFile(
       fileSize: result.data.length,
     }
   } catch (err) {
-    console.error('❌ Export failed:', err)
+    logger.error('migration', '❌ Export failed:', err)
     return {
       success: false,
       outputPath,
@@ -177,7 +176,7 @@ export async function backupEncryptedData(backupPath: string): Promise<{
   backupSize: number
 }> {
   try {
-    console.log(`🔐 Creating backup of encrypted data...`)
+    logger.info('migration', `🔐 Creating backup of encrypted data...`)
 
     // Get database statistics
     const stats = await messageDb.getStatistics()
@@ -199,7 +198,7 @@ export async function backupEncryptedData(backupPath: string): Promise<{
       encoding: Encoding.UTF8,
     })
 
-    console.log(`✅ Backup created with ${stats.totalMessages} messages and ${stats.totalMedia} media`)
+    logger.info('migration', `✅ Backup created with ${stats.totalMessages} messages and ${stats.totalMedia} media`)
 
     return {
       success: true,
@@ -208,7 +207,7 @@ export async function backupEncryptedData(backupPath: string): Promise<{
       backupSize: JSON.stringify(backupData).length,
     }
   } catch (err) {
-    console.error('❌ Backup failed:', err)
+    logger.error('migration', '❌ Backup failed:', err)
     return {
       success: false,
       messagesCount: 0,
@@ -254,7 +253,7 @@ export async function getEncryptionStats(): Promise<{
       },
     }
   } catch (err) {
-    console.error('❌ Failed to get encryption stats:', err)
+    logger.error('migration', '❌ Failed to get encryption stats:', err)
     return {
       totalMessages: 0,
       totalMediaFiles: 0,
@@ -283,7 +282,7 @@ export async function performHealthCheck(): Promise<{
   const recommendations: string[] = []
 
   try {
-    console.log('🏥 Performing health check...')
+    logger.info('migration', '🏥 Performing health check...')
 
     // Check database
     const stats = await messageDb.getStatistics()
@@ -316,13 +315,13 @@ export async function performHealthCheck(): Promise<{
         path: testFile,
         directory: Directory.Documents,
       })
-    } catch (err) {
+    } catch {
       issues.push('Could not write test file. Check file system permissions.')
     }
 
     const healthy = issues.length === 0
 
-    console.log(`${healthy ? '✅' : '⚠️'} Health check complete. Issues: ${issues.length}`)
+    logger.info('migration', `${healthy ? '✅' : '⚠️'} Health check complete. Issues: ${issues.length}`)
 
     return {
       healthy,
@@ -331,7 +330,7 @@ export async function performHealthCheck(): Promise<{
       timestamp: Date.now(),
     }
   } catch (err) {
-    console.error('❌ Health check failed:', err)
+    logger.error('migration', '❌ Health check failed:', err)
     return {
       healthy: false,
       issues: ['Health check failed: ' + String(err)],
@@ -351,17 +350,17 @@ export async function cleanupOldData(olderThanDays: number): Promise<{
   success: boolean
 }> {
   try {
-    console.log(`🧹 Cleaning up data older than ${olderThanDays} days...`)
+    logger.info('migration', `🧹 Cleaning up data older than ${olderThanDays} days...`)
 
-    const cutoffTime = Date.now() - olderThanDays * 24 * 60 * 60 * 1000
+    const _cutoffTime = Date.now() - olderThanDays * 24 * 60 * 60 * 1000
 
-    let messagesDeleted = 0
-    let mediaDeleted = 0
+    const messagesDeleted = 0
+    const mediaDeleted = 0
 
     // This would require implementing date-based filtering in messageDb
     // For now, this is a placeholder for the cleanup logic
 
-    console.log(`✅ Cleanup complete. Deleted ${messagesDeleted} messages and ${mediaDeleted} media`)
+    logger.info('migration', `✅ Cleanup complete. Deleted ${messagesDeleted} messages and ${mediaDeleted} media`)
 
     return {
       messagesDeleted,
@@ -369,7 +368,7 @@ export async function cleanupOldData(olderThanDays: number): Promise<{
       success: true,
     }
   } catch (err) {
-    console.error('❌ Cleanup failed:', err)
+    logger.error('migration', '❌ Cleanup failed:', err)
     return {
       messagesDeleted: 0,
       mediaDeleted: 0,
@@ -411,7 +410,7 @@ export async function getConversationStats(conversationId: string): Promise<{
       newestMessage,
     }
   } catch (err) {
-    console.error('❌ Failed to get conversation stats:', err)
+    logger.error('migration', '❌ Failed to get conversation stats:', err)
     return {
       conversationId,
       messageCount: 0,
@@ -442,7 +441,7 @@ export async function debugListAllEncryptedFiles(): Promise<
       totalChunks: 0, // Would need to count chunks
     }))
   } catch (err) {
-    console.error('❌ Failed to list encrypted files:', err)
+    logger.error('migration', '❌ Failed to list encrypted files:', err)
     return []
   }
 }

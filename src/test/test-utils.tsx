@@ -84,6 +84,8 @@ export const defaultMockContext = {
   setContactInfoOpen: vi.fn(),
   replyTo: null,
   setReplyTo: vi.fn(),
+  mutedChats: [],
+  toggleMuteChat: vi.fn(),
   settings: {
     notifications: true,
     groupNotifications: true,

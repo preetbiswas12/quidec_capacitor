@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Mail, Check, X } from 'lucide-react';
+import { Mail, X } from 'lucide-react';
 
 interface SecurityActionModalProps {
   isOpen: boolean;

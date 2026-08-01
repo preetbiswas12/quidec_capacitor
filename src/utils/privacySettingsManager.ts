@@ -316,7 +316,14 @@ export async function setTypingIndicator(uid: string, visible: boolean): Promise
 /**
  * Export all user settings (for backup or migration)
  */
-export async function exportUserSettings(uid: string): Promise<any> {
+export interface SettingsBackup {
+  privacy?: Partial<PrivacySettings>;
+  security?: Partial<AccountSecuritySettings>;
+  blocklist?: string[];
+  exportedAt?: string;
+}
+
+export async function exportUserSettings(uid: string): Promise<SettingsBackup> {
   try {
     const privacy = await getPrivacySettings(uid);
     const security = await getAccountSecuritySettings(uid);
@@ -337,7 +344,7 @@ export async function exportUserSettings(uid: string): Promise<any> {
 /**
  * Import user settings from backup
  */
-export async function importUserSettings(uid: string, settingsBackup: any): Promise<void> {
+export async function importUserSettings(uid: string, settingsBackup: SettingsBackup): Promise<void> {
   try {
     if (settingsBackup.privacy) {
       await updatePrivacySettings(uid, settingsBackup.privacy);

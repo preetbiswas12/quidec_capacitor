@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo } from 'react';
+import { useState, useRef, useEffect, useMemo, memo } from 'react';
 import { Search, X } from 'lucide-react';
 
 const EMOJI_CATEGORIES: Record<string, string[]> = {
@@ -44,7 +44,7 @@ function saveRecentEmoji(emoji: string) {
   } catch { /* ignore */ }
 }
 
-export default function EmojiPicker({ onSelect, onClose }: { onSelect: (emoji: string) => void; onClose: () => void }) {
+function EmojiPicker({ onSelect, onClose }: { onSelect: (emoji: string) => void; onClose: () => void }) {
   const [activeCategory, setActiveCategory] = useState('Recent');
   const [search, setSearch] = useState('');
   const [recentEmojis, setRecentEmojis] = useState<string[]>(getRecentEmojis);
@@ -83,6 +83,7 @@ export default function EmojiPicker({ onSelect, onClose }: { onSelect: (emoji: s
             value={search}
             onChange={e => setSearch(e.target.value)}
             placeholder="Search emoji"
+            aria-label="Search emoji"
             className="flex-1 bg-transparent outline-none text-wa-primary placeholder:text-wa-text-muted text-sm"
           />
           {search && <button onClick={() => setSearch('')}><X size={14} className="text-wa-text-muted" /></button>}
@@ -108,11 +109,12 @@ export default function EmojiPicker({ onSelect, onClose }: { onSelect: (emoji: s
         {filteredEmojis.length === 0 ? (
           <p className="text-wa-text-muted text-sm text-center py-8">No emojis found</p>
         ) : (
-          <div className="grid grid-cols-8 gap-0.5">
+          <div className="grid grid-cols-8 gap-0.5" role="grid">
             {filteredEmojis.map((emoji, i) => (
               <button
                 key={`${emoji}-${i}`}
                 onClick={() => handleSelect(emoji)}
+                aria-label={emoji}
                 className="text-2xl p-1.5 rounded-lg hover:bg-wa-secondary/50 active:scale-125 transition-all duration-100 flex items-center justify-center"
               >
                 {emoji}
@@ -124,3 +126,5 @@ export default function EmojiPicker({ onSelect, onClose }: { onSelect: (emoji: s
     </div>
   );
 }
+
+export default memo(EmojiPicker);

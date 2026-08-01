@@ -2,6 +2,7 @@ import { Camera } from '@capacitor/camera';
 import { Filesystem } from '@capacitor/filesystem';
 import { Device } from '@capacitor/device';
 import { Preferences } from '@capacitor/preferences';
+import logger from './logger';
 
 export type PermissionType = 'camera' | 'photos' | 'microphone' | 'location' | 'storage';
 
@@ -92,7 +93,7 @@ export const permissionManager = {
       const isNative = info.platform !== 'web';
 
       if (!isNative) {
-        console.log(`🌐 Web platform: Permission ${type} handled by browser`);
+        logger.info('permissions', `Web platform: Permission ${type} handled by browser`);
         return true;
       }
 
@@ -106,6 +107,15 @@ export const permissionManager = {
           return status.photos === 'granted';
         }
         case 'storage': {
+          // On Android 13+ (API 33+), READ_EXTERNAL_STORAGE is deprecated.
+          // Use Camera plugin's 'photos' permission which maps to READ_MEDIA_IMAGES.
+          // This triggers the system media permission dialog on modern Android.
+          const apiLevel = (info as unknown as Record<string, unknown>).androidSDKVersion as number || 0;
+          if (apiLevel >= 33) {
+            const status = await Camera.requestPermissions({ permissions: ['photos'] });
+            return status.photos === 'granted';
+          }
+          // Android 12 and below: legacy filesystem permission
           const status = await Filesystem.requestPermissions();
           return status.publicStorage === 'granted';
         }
@@ -124,7 +134,7 @@ export const permissionManager = {
               navigator.geolocation.getCurrentPosition(resolve, reject);
             });
             return !!position;
-          } catch (e) {
+          } catch {
             return false;
           }
         }
@@ -132,7 +142,7 @@ export const permissionManager = {
           return false;
       }
     } catch (err) {
-      console.error(`❌ Permission request failed for ${type}:`, err);
+      logger.error('permissions', `Permission request failed for ${type}: ${err}`);
       return false;
     }
   },
@@ -150,8 +160,13 @@ export const permissionManager = {
           return (await Camera.checkPermissions()).camera === 'granted';
         case 'photos':
           return (await Camera.checkPermissions()).photos === 'granted';
-        case 'storage':
+        case 'storage': {
+          const apiLevel = (info as unknown as Record<string, unknown>).androidSDKVersion as number || 0;
+          if (apiLevel >= 33) {
+            return (await Camera.checkPermissions()).photos === 'granted';
+          }
           return (await Filesystem.checkPermissions()).publicStorage === 'granted';
+        }
         case 'microphone':
           return true;
         default:

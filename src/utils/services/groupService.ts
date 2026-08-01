@@ -11,7 +11,6 @@ import {
   setDoc,
   updateDoc,
   arrayUnion,
-  arrayRemove,
   query,
   where,
   getDocs,
@@ -23,10 +22,9 @@ import {
   onSnapshot,
 } from 'firebase/firestore';
 import { db } from '../firebase';
-import { sanitizePathComponent } from './shared';
 import { getGroupKey } from './shared';
-import { encryptMessage, decryptMessage } from '../encryption';
 import { validateGroupName, validateGroupDescription, groupCreateLimiter } from '../validators';
+import logger from '../logger';
 
 export { getGroupKey } from './shared';
 
@@ -45,7 +43,7 @@ async function assertAdmin(groupId: string, callerId: string): Promise<void> {
 /**
  * Assert caller is a member of the group (or the group exists for invite join).
  */
-async function assertMember(groupId: string, userId: string): Promise<void> {
+async function _assertMember(groupId: string, userId: string): Promise<void> {
   const snap = await getDoc(doc(db, 'groups', groupId));
   if (!snap.exists()) throw new Error('Group not found');
   const members = snap.data().members || [];
@@ -101,11 +99,12 @@ export const groupService = {
         updatedAt: serverTimestamp(),
       });
 
-      console.log(`✅ Group created: ${groupId} (invite: ${inviteCode})`);
+      logger.info('group', `✅ Group created: ${groupId} (invite: ${inviteCode})`);
       return groupId;
-    } catch (error: any) {
-      console.error('❌ Error creating group:', error.message);
-      throw new Error(`Failed to create group: ${error.message}`);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('group', '❌ Error creating group:', message);
+      throw new Error(`Failed to create group: ${message}`);
     }
   },
 
@@ -135,10 +134,11 @@ export const groupService = {
         updatedAt: serverTimestamp(),
       });
 
-      console.log(`✅ User ${userId} joined group ${groupId} via invite code`);
+      logger.info('group', `✅ User ${userId} joined group ${groupId} via invite code`);
       return groupId;
-    } catch (error: any) {
-      console.error('❌ Error joining by invite code:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('group', '❌ Error joining by invite code:', message);
       throw error;
     }
   },
@@ -146,13 +146,14 @@ export const groupService = {
   /**
    * Get group info
    */
-  async getGroup(groupId: string): Promise<any> {
+  async getGroup(groupId: string): Promise<Record<string, unknown> | null> {
     try {
       const snap = await getDoc(doc(db, 'groups', groupId));
       if (!snap.exists()) return null;
       return { id: snap.id, ...snap.data() };
-    } catch (error: any) {
-      console.error('❌ Error getting group:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('group', '❌ Error getting group:', message);
       return null;
     }
   },
@@ -167,9 +168,10 @@ export const groupService = {
         ...updates,
         updatedAt: serverTimestamp(),
       });
-      console.log(`✅ Group updated: ${groupId}`);
-    } catch (error: any) {
-      console.error('❌ Error updating group:', error.message);
+      logger.info('group', `✅ Group updated: ${groupId}`);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('group', '❌ Error updating group:', message);
       throw error;
     }
   },
@@ -198,9 +200,10 @@ export const groupService = {
         members: arrayUnion(...newMembers),
         updatedAt: serverTimestamp(),
       });
-      console.log(`✅ Added ${newMembers.length} members to ${groupId}`);
-    } catch (error: any) {
-      console.error('❌ Error adding members:', error.message);
+      logger.info('group', `✅ Added ${newMembers.length} members to ${groupId}`);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('group', '❌ Error adding members:', message);
       throw error;
     }
   },
@@ -233,17 +236,30 @@ export const groupService = {
         admins: updatedAdmins,
         updatedAt: serverTimestamp(),
       });
-      console.log(`✅ Removed member ${memberId} from ${groupId}`);
-    } catch (error: any) {
-      console.error('❌ Error removing member:', error.message);
+      logger.info('group', `✅ Removed member ${memberId} from ${groupId}`);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('group', '❌ Error removing member:', message);
       throw error;
     }
   },
 
   /**
-   * Leave group (remove self). Any member can leave.
+   * Leave group (remove self). Admins must transfer ownership first if they're the last admin.
    */
   async leaveGroup(groupId: string, userId: string): Promise<void> {
+    const groupRef = doc(db, 'groups', groupId);
+    const groupSnap = await getDoc(groupRef);
+    if (!groupSnap.exists()) throw new Error('Group not found');
+
+    const data = groupSnap.data();
+    const admins: string[] = data.admins || [];
+
+    // Last admin cannot leave without transferring ownership first
+    if (admins.includes(userId) && admins.length <= 1) {
+      throw new Error('You are the last admin. Transfer ownership before leaving.');
+    }
+
     await this.removeMember(groupId, userId);
   },
 
@@ -258,20 +274,27 @@ export const groupService = {
       const groupSnap = await getDoc(groupRef);
       if (!groupSnap.exists()) throw new Error('Group not found');
 
-      const members = groupSnap.data().members || [];
+      const data = groupSnap.data();
+      const members = data.members || [];
       if (!members.includes(newOwnerId)) {
         throw new Error('New owner must be a group member');
       }
 
+      const oldCreatorId = data.creatorId;
+      const currentAdmins: string[] = data.admins || [];
+      // Add new owner to admins if not already there, remove old owner
+      const updatedAdmins = [...new Set([...currentAdmins, newOwnerId])].filter(id => id !== oldCreatorId);
+
       await updateDoc(groupRef, {
         creatorId: newOwnerId,
-        admins: [newOwnerId],
+        admins: updatedAdmins,
         updatedAt: serverTimestamp(),
       });
 
-      console.log(`✅ Ownership of ${groupId} transferred to ${newOwnerId}`);
-    } catch (error: any) {
-      console.error('❌ Error transferring ownership:', error.message);
+      logger.info('group', `✅ Ownership of ${groupId} transferred to ${newOwnerId}`);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('group', '❌ Error transferring ownership:', message);
       throw error;
     }
   },
@@ -279,7 +302,7 @@ export const groupService = {
   /**
    * Listen to groups that the user belongs to
    */
-  listenToUserGroups(userId: string, callback: (groups: any[]) => void) {
+  listenToUserGroups(userId: string, callback: (groups: Record<string, unknown>[]) => void) {
     const q = query(
       collection(db, 'groups'),
       where('members', 'array-contains', userId),
@@ -290,7 +313,7 @@ export const groupService = {
       const groups = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       callback(groups);
     }, (err) => {
-      console.error('❌ Error listening to groups:', err);
+      logger.error('group', '❌ Error listening to groups:', err);
       callback([]);
     });
   },
@@ -324,11 +347,11 @@ export const groupService = {
           encryptedContent = await encryptMessage(content, groupKey);
           isEncrypted = true;
         } catch (encErr) {
-          console.warn('⚠️ Group message encryption failed, storing plaintext:', encErr);
+          logger.warn('group', '⚠️ Group message encryption failed, storing plaintext:', encErr);
         }
       }
 
-      const messageData: any = {
+      const messageData: Record<string, unknown> = {
         messageId,
         groupId,
         senderId,
@@ -346,18 +369,19 @@ export const groupService = {
 
       await setDoc(doc(db, 'groups', groupId, 'messages', messageId), messageData);
 
-      // Update group's last message (use plaintext for preview;Firestore rules should restrict reads)
+      // Update group's last message — never store plaintext in Firestore (relay-only architecture)
       await updateDoc(doc(db, 'groups', groupId), {
-        lastMessage: content.substring(0, 100),
+        lastMessage: '[Encrypted group message]',
         lastMessageSender: senderId,
         lastMessageTime: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
 
-      console.log(`📤 Group message sent: ${messageId}`);
+      logger.info('group', `📤 Group message sent: ${messageId}`);
       return messageId;
-    } catch (error: any) {
-      console.error('❌ Error sending group message:', error.message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('group', '❌ Error sending group message:', message);
       throw error;
     }
   },
@@ -365,7 +389,7 @@ export const groupService = {
   /**
    * Listen to group messages in real-time. Decrypts E2E content.
    */
-  listenToGroupMessages(groupId: string, callback: (messages: any[]) => void) {
+  listenToGroupMessages(groupId: string, callback: (messages: Record<string, unknown>[]) => void) {
     const q = query(
       collection(db, 'groups', groupId, 'messages'),
       orderBy('timestamp', 'asc')
@@ -382,7 +406,7 @@ export const groupService = {
           try {
             decryptedContent = await decryptMessage(data.content, groupKey);
           } catch (decErr) {
-            console.warn('⚠️ Failed to decrypt group message:', doc.id, decErr);
+            logger.warn('group', '⚠️ Failed to decrypt group message:', doc.id, decErr);
             decryptedContent = '[Encrypted message]';
           }
         }
@@ -395,7 +419,7 @@ export const groupService = {
       }));
       callback(messages);
     }, (err) => {
-      console.error('❌ Error listening to group messages:', err);
+      logger.error('group', '❌ Error listening to group messages:', err);
       callback([]);
     });
   },
@@ -424,7 +448,7 @@ export const groupService = {
 
       await batch.commit();
     } catch (err) {
-      console.warn('⚠️ Error marking group messages read:', err);
+      logger.warn('group', '⚠️ Error marking group messages read:', err);
     }
   },
 
@@ -434,16 +458,16 @@ export const groupService = {
   async sendGroupNotification(
     groupId: string,
     memberId: string,
-    groupName: string,
-    senderName: string,
-    content: string
+    _groupName: string,
+    _senderName: string,
+    _content: string
   ): Promise<void> {
     try {
       // RTDB notification removed — server handles push notifications via FCM.
       // This function is kept as a no-op for backward compatibility.
-      console.log(`📬 Group notification for ${memberId} — handled by server push`);
+      logger.info('group', `📬 Group notification for ${memberId} — handled by server push`);
     } catch (err) {
-      console.warn('⚠️ Failed to queue group notification:', err);
+      logger.warn('group', '⚠️ Failed to queue group notification:', err);
     }
   },
 };

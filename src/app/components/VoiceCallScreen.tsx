@@ -1,21 +1,22 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useMemo, memo } from 'react';
 import type { ReactNode } from 'react';
 import { useParams, useNavigate } from 'react-router';
 import {
-  PhoneOff, Mic, MicOff, Volume2, VolumeX, Video, MessageSquare, Users, MoreVertical
+  PhoneOff, Mic, MicOff, Volume2, VolumeX, Video, MessageSquare, MoreVertical
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { toast } from 'sonner';
 import { useApp } from '../context/AppContext';
 import Avatar from './Avatar';
 import { useSocketCall } from '../../utils/hooks/useSocketCall';
 
-const MAX_RECONNECT_ATTEMPTS = 5;
+const _MAX_RECONNECT_ATTEMPTS = 5;
 
-export default function VoiceCallScreen() {
+function VoiceCallScreen() {
   const { id: contactId } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { contacts, currentUser, saveCallRecord } = useApp();
-  const contact = contacts.find(c => c.id === contactId) || (contactId === currentUser?.userId && currentUser ? {
+  const contact = useMemo(() => contacts.find(c => c.id === contactId) || (contactId === currentUser?.userId && currentUser ? {
     id: currentUser.userId,
     userId: currentUser.userId,
     name: `${currentUser.name} (You)`,
@@ -25,17 +26,17 @@ export default function VoiceCallScreen() {
     isOnline: true,
     lastSeen: 'online',
     about: currentUser.about || 'Available'
-  } as any : null);
+  } : null), [contacts, contactId, currentUser]);
 
   const {
     activeCall,
-    localStream: hookLocalStream,
-    remoteStream,
+    localStream: _hookLocalStream,
+    remoteStream: _remoteStream,
     audioMuted,
     callDuration,
     initiateCall,
     acceptCall,
-    rejectCall,
+    rejectCall: _rejectCall,
     endCall: hookEndCall,
     toggleAudio,
   } = useSocketCall(currentUser?.userId || '');
@@ -43,7 +44,7 @@ export default function VoiceCallScreen() {
   const [callState, setCallState] = useState<'calling' | 'connected' | 'ended'>('calling');
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(false);
-  const [duration, setDuration] = useState(0);
+  const [_duration, setDuration] = useState(0);
   const timerRef = useRef<ReturnType<typeof setInterval>>();
   const navigateTimerRef = useRef<ReturnType<typeof setTimeout>>();
   const isReceiverRef = useRef(false);
@@ -55,8 +56,6 @@ export default function VoiceCallScreen() {
       navigate('/app');
     }
   }, [contact, currentUser, navigate]);
-
-  if (!contact) return null;
 
   // Sync call state from hook
   useEffect(() => {
@@ -77,7 +76,7 @@ export default function VoiceCallScreen() {
         navigateTimerRef.current = setTimeout(() => navigate(-1), 1500);
       }
     }
-  }, [activeCall?.status]);
+  }, [activeCall?.status, activeCall, currentUser, contactId, saveCallRecord, navigate]);
 
   // Sync duration from hook
   useEffect(() => {
@@ -100,23 +99,26 @@ export default function VoiceCallScreen() {
 
     if (isReceiver && activeCall?.callId) {
       acceptCall(activeCall.callId);
-    } else {
+    } else if (contact) {
       initiateCall(contact.id, 'voice');
     }
 
     return () => {
       if (navigateTimerRef.current) clearTimeout(navigateTimerRef.current);
     };
-  }, [contact?.id, currentUser?.userId]);
+  }, [contact?.id, currentUser?.userId, activeCall?.callId, acceptCall, initiateCall, contact, currentUser]);
 
   useEffect(() => {
     if (callState === 'connected') {
+      if (timerRef.current) clearInterval(timerRef.current);
       timerRef.current = setInterval(() => setDuration(d => { durationRef.current = d + 1; return d + 1; }), 1000);
     }
-    return () => clearInterval(timerRef.current);
+    return () => { if (timerRef.current) clearInterval(timerRef.current); };
   }, [callState]);
 
-  const formatDuration = (s: number) => {
+  if (!contact) return null;
+
+  const _formatDuration = (s: number) => {
     const m = Math.floor(s / 60).toString().padStart(2, '0');
     const sec = (s % 60).toString().padStart(2, '0');
     return `${m}:${sec}`;
@@ -127,7 +129,10 @@ export default function VoiceCallScreen() {
   };
 
   const toggleSpeaker = () => {
-    setIsSpeakerOn(!isSpeakerOn);
+    const next = !isSpeakerOn;
+    setIsSpeakerOn(next);
+    // NOTE: Actual speaker routing requires @capacitor-community/speaker plugin
+    toast.info(next ? 'Speaker on' : 'Speaker off');
   };
 
   const handleEndCall = () => {
@@ -150,6 +155,7 @@ export default function VoiceCallScreen() {
       <div
         className="absolute inset-0"
         style={{
+          /* Call screens require a consistent dark gradient regardless of theme — hardcoded intentionally */
           background: `linear-gradient(to bottom, #1a2a35, #0d1a20)`,
         }}
       />
@@ -178,7 +184,7 @@ export default function VoiceCallScreen() {
             <div className="w-2 h-2 rounded-full bg-wa-accent animate-pulse" />
             <span className="text-white/80 text-sm">Veill</span>
           </div>
-          <button className="text-white/60 hover:text-white p-2">
+          <button onClick={() => toast.info('Call options coming soon')} className="text-white/60 hover:text-white p-2">
             <MoreVertical size={20} />
           </button>
         </div>
@@ -272,7 +278,7 @@ export default function VoiceCallScreen() {
         )}
 
         {/* Controls */}
-        <div className="mt-auto mb-16 w-full">
+        <div className="mt-auto pb-safe w-full">
           <div className="grid grid-cols-4 gap-4 mb-8">
             <CallButton
               icon={isMuted ? <MicOff size={22} /> : <Mic size={22} />}
@@ -283,7 +289,7 @@ export default function VoiceCallScreen() {
             <CallButton
               icon={<Video size={22} />}
               label="Video"
-              onClick={() => navigate(`/call/video/${contactId}`)}
+              onClick={() => { navigate(`/call/video/${contactId}`); }}
             />
             <CallButton
               icon={isSpeakerOn ? <Volume2 size={22} /> : <VolumeX size={22} />}
@@ -294,7 +300,7 @@ export default function VoiceCallScreen() {
             <CallButton
               icon={<MessageSquare size={22} />}
               label="Message"
-              onClick={() => navigate(-1)}
+              onClick={() => { handleEndCall(); navigate(-1); }}
             />
           </div>
 
@@ -303,6 +309,7 @@ export default function VoiceCallScreen() {
             <motion.button
               onClick={handleEndCall}
               whileTap={{ scale: 0.9 }}
+              aria-label="End call"
               className="w-16 h-16 bg-red-500 rounded-full flex items-center justify-center shadow-xl hover:bg-red-600 transition-colors"
             >
               <PhoneOff size={28} className="text-white" />
@@ -323,6 +330,7 @@ function CallButton({ icon, label, active, onClick }: {
   return (
     <button
       onClick={onClick}
+      aria-label={label}
       className={`flex flex-col items-center gap-2 transition-all`}
     >
       <div className={`w-14 h-14 rounded-full flex items-center justify-center transition-colors ${active ? 'bg-white text-wa-main' : 'bg-white/15 text-white hover:bg-white/25'}`}>
@@ -332,3 +340,5 @@ function CallButton({ icon, label, active, onClick }: {
     </button>
   );
 }
+
+export default memo(VoiceCallScreen);

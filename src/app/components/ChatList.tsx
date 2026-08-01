@@ -1,8 +1,9 @@
 import { useState, useRef } from 'react';
-import { Search, Archive, X, Timer } from 'lucide-react';
+import { Search, Archive, Timer } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import { useApp } from '../context/AppContext';
+import type { Chat, Contact } from '../context/AppContext';
 import Avatar from './Avatar';
 import TypingDots from './TypingDots';
 import SkeletonChatRow from './SkeletonChatRow';
@@ -15,6 +16,7 @@ export default function ChatList() {
     chatFilter, setChatFilter,
     isDisappearingActive,
     chatsLoaded,
+    refreshChats,
   } = useApp();
 
   const getContact = (id: string) => contacts.find(c => c.id === id);
@@ -42,9 +44,10 @@ export default function ChatList() {
     if (pullDistance > 60) {
       setIsRefreshing(true);
       if (navigator.vibrate) navigator.vibrate(10);
-      setTimeout(() => {
-        window.location.reload();
-      }, 500);
+      refreshChats().finally(() => {
+        setIsRefreshing(false);
+        setPullDistance(0);
+      });
     } else {
       setPullDistance(0);
     }
@@ -220,8 +223,8 @@ export default function ChatList() {
 }
 
 function ChatRow({ chat, contact, isActive, isTyping, onOpen, isPinned, isDisappearing }: {
-  chat: any;
-  contact: any;
+  chat: Chat;
+  contact: Contact;
   isActive: boolean;
   isTyping: boolean;
   onOpen: () => void;
@@ -231,10 +234,11 @@ function ChatRow({ chat, contact, isActive, isTyping, onOpen, isPinned, isDisapp
   if (!contact) return null;
   const lastMsg = chat.lastMessage;
   const isMe = !chat.lastMessageSender;
-  const timeStr = typeof chat.lastMessageTime === 'string'
-    ? chat.lastMessageTime
-    : chat.lastMessageTime?.seconds
-      ? new Date(chat.lastMessageTime.seconds * 1000).toLocaleTimeString()
+  const rawTime = chat.lastMessageTime as unknown as string | { seconds?: number } | null;
+  const timeStr = typeof rawTime === 'string'
+    ? rawTime
+    : rawTime?.seconds
+      ? new Date(rawTime.seconds * 1000).toLocaleTimeString()
       : '';
 
   return (
